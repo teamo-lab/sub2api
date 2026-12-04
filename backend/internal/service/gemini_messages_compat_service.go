@@ -1174,7 +1174,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 	} else {
 		if useUpstreamStream {
-			collected, usageObj, err := collectGeminiSSE(resp.Body, true)
+			var refused bool
+			collected, usageObj, err := collectGeminiSSEObserving(resp.Body, true, func(frame map[string]any) {
+				refused = refused || geminiMessageRefused(frame)
+			})
 			if err != nil {
 				return nil, geminiCollectReadFailure(ctx, c, account, watchdog, err)
 			}
@@ -1182,6 +1185,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 			upstreamResponseModelObserverFromContext(c).ObserveGemini(collectedBytes)
 			observeGeminiImageOutputs(c, collectedBytes)
 			claudeResp, usageObj2 := convertGeminiToClaudeMessage(collected, originalModel, collectedBytes, false)
+			if refused {
+				claudeResp["stop_reason"] = "refusal"
+			}
 			usage = usageObj2
 			if usageObj != nil && (usageObj.InputTokens > 0 || usageObj.OutputTokens > 0 || usageObj.CacheReadInputTokens > 0) {
 				usage = usageObj
@@ -2244,6 +2250,9 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	}
 
 	claudeResp, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, unwrappedBody, false)
+	if geminiMessageRefused(geminiResp) {
+		claudeResp["stop_reason"] = "refusal"
+	}
 	c.JSON(http.StatusOK, claudeResp)
 
 	return usage, nil
@@ -2284,6 +2293,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	var firstTokenMs *int
 	var usage ClaudeUsage
 	finishReason := ""
+	refused := false
 	sawToolUse := false
 
 	nextBlockIndex := 0
@@ -2342,6 +2352,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 			finishReason = fr
 		}
+		refused = refused || geminiMessageRefused(geminiResp)
 
 		parts := extractGeminiParts(geminiResp)
 		for _, part := range parts {
@@ -2561,7 +2572,9 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	}
 
 	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
-	if sawToolUse {
+	if refused {
+		stopReason = "refusal"
+	} else if sawToolUse {
 		stopReason = "tool_use"
 	}
 
@@ -2643,6 +2656,10 @@ func unwrapIfNeeded(isOAuth bool, raw []byte) []byte {
 }
 
 func collectGeminiSSE(body io.Reader, isOAuth bool) (map[string]any, *ClaudeUsage, error) {
+	return collectGeminiSSEObserving(body, isOAuth, nil)
+}
+
+func collectGeminiSSEObserving(body io.Reader, isOAuth bool, observe func(map[string]any)) (map[string]any, *ClaudeUsage, error) {
 	reader := bufio.NewReader(body)
 
 	var last map[string]any
@@ -2676,6 +2693,9 @@ func collectGeminiSSE(body io.Reader, isOAuth bool) (map[string]any, *ClaudeUsag
 						_ = json.Unmarshal(rawBytes, &parsed)
 					}
 					if parsed != nil {
+						if observe != nil {
+							observe(parsed)
+						}
 						last = parsed
 						if u := extractGeminiUsage(rawBytes); u != nil {
 							usage = u
@@ -3604,6 +3624,20 @@ func computeGeminiSnapshotDelta(seen, incoming string) (delta, newSeen string) {
 	}
 	// Delta mode: treat incoming as incremental chunk.
 	return incoming, seen + incoming
+}
+
+func geminiMessageRefused(frame map[string]any) bool {
+	if candidates, _ := frame["candidates"].([]any); len(candidates) == 0 {
+		feedback, _ := frame["promptFeedback"].(map[string]any)
+		reason, _ := feedback["blockReason"].(string)
+		return strings.TrimSpace(reason) != ""
+	}
+	switch strings.ToUpper(strings.TrimSpace(extractGeminiFinishReason(frame))) {
+	case "SAFETY", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY", "RECITATION":
+		return true
+	default:
+		return false
+	}
 }
 
 func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
