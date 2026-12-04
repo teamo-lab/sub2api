@@ -71,7 +71,18 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		}
 	}
 
+	ensureMaxTokensAboveThinkingBudget(out)
 	return out, nil
+}
+
+func ensureMaxTokensAboveThinkingBudget(out *AnthropicRequest) {
+	if out == nil || out.Thinking == nil || out.Thinking.Type != "enabled" {
+		return
+	}
+	const padding = 1000
+	if budget := out.Thinking.BudgetTokens; budget > 0 && out.MaxTokens <= budget {
+		out.MaxTokens = budget + padding
+	}
 }
 
 // claudeRequiresAdaptiveThinking reports Claude models that reject manual
