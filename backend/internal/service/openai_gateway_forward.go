@@ -1267,6 +1267,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if rejected := newOpenAIContentAuditRejection(c, account, upstreamModel, resp.StatusCode, respBody); rejected != nil {
 				return nil, rejected
 			}
+			if retry, failover := recoverResponsesToolsChatOnly(c, account, resp, respBody); retry {
+				continue
+			} else if failover != nil {
+				return nil, failover
+			}
 			if s.shouldFailoverOpenAIUpstreamResponse(resp.StatusCode, upstreamMsg, respBody) {
 				upstreamDetail := ""
 				if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {

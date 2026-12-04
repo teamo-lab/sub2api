@@ -438,6 +438,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if rejected := newOpenAIContentAuditRejection(c, account, reqModel, resp.StatusCode, probeBody); rejected != nil {
 				return nil, rejected
 			}
+			if retry, failover := recoverResponsesToolsChatOnly(c, account, resp, probeBody); retry {
+				continue
+			} else if failover != nil {
+				return nil, failover
+			}
 			if shouldFailoverOpenAIPassthroughResponse(account, resp.StatusCode, probeBody) {
 				return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 			}
