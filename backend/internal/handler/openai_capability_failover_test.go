@@ -34,6 +34,8 @@ const (
 	capabilityModel404         capabilityFailure = "model_404"
 	capabilityToolChoiceHTTP   capabilityFailure = "tool_choice_http_502"
 	capabilityToolChoiceStream capabilityFailure = "tool_choice_stream"
+	capabilityChatOnly         capabilityFailure = "chat_only_400"
+	capabilityBadParam         capabilityFailure = "invalid_parameter_400"
 	capabilityEdgeBlock403     capabilityFailure = "cloudflare_403_1010"
 )
 
@@ -41,18 +43,35 @@ const (
 // "this account can't serve this request" error; every other account answers.
 type capabilityUpstream struct {
 	service.HTTPUpstream
-	mu      sync.Mutex
-	calls   []int64
-	failing map[int64]bool
-	failure capabilityFailure
+	mu       sync.Mutex
+	calls    []int64
+	failing  map[int64]bool
+	failure  capabilityFailure
+	failOnce bool
+	bodies   [][]byte
 }
 
-func (u *capabilityUpstream) Do(_ *http.Request, _ string, id int64, _ int) (*http.Response, error) {
+func (u *capabilityUpstream) Do(req *http.Request, _ string, id int64, _ int) (*http.Response, error) {
 	u.mu.Lock()
 	u.calls = append(u.calls, id)
+	attempt := len(u.calls)
+	if u.failure == capabilityChatOnly {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			u.mu.Unlock()
+			return nil, err
+		}
+		u.bodies = append(u.bodies, body)
+	}
 	u.mu.Unlock()
-	if u.failing[id] {
+	if u.failing[id] && (!u.failOnce || attempt == 1) {
 		switch u.failure {
+		case capabilityChatOnly, capabilityBadParam:
+			message := "gpt-6.1-terra requires Responses for tool calls; this account only supports Chat Completions"
+			if u.failure == capabilityBadParam {
+				message = "invalid reasoning effort"
+			}
+			return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"` + message + `"}}`))}, nil
 		case capabilityModel404:
 			body := `{"error":{"type":"model_not_found","message":"Model \"gpt-6.1-terra\" is not supported by any configured account in this group"}}`
 			return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -119,8 +138,9 @@ func (r *capabilityPenaltyRepo) recorded() []string {
 }
 
 type capabilityHarness struct {
-	h    *OpenAIGatewayHandler
-	repo *capabilityPenaltyRepo
+	h     *OpenAIGatewayHandler
+	repo  *capabilityPenaltyRepo
+	usage *lateFailureUsage
 }
 
 func newCapabilityHarness(t *testing.T, u *capabilityUpstream, passthrough bool) *capabilityHarness {
@@ -142,9 +162,10 @@ func newCapabilityHarness(t *testing.T, u *capabilityUpstream, passthrough bool)
 	concurrency := service.NewConcurrencyService(cache)
 	rateLimit := service.NewRateLimitService(repo, nil, cfg, nil, nil)
 	h := newOpenAIResponsesFailoverTestHandler(t, u, service.AccountTypeAPIKey)
-	h.gatewayService = service.NewOpenAIGatewayService(repo, &lateFailureUsage{}, nil, nil, nil, nil, nil, cfg, nil, concurrency, service.NewBillingService(cfg, nil), rateLimit, nil, u, service.NewDeferredService(repo, nil, time.Hour), nil, nil, nil, nil, nil, nil, nil)
+	usage := &lateFailureUsage{}
+	h.gatewayService = service.NewOpenAIGatewayService(repo, usage, nil, nil, nil, nil, nil, cfg, nil, concurrency, service.NewBillingService(cfg, nil), rateLimit, nil, u, service.NewDeferredService(repo, nil, time.Hour), nil, nil, nil, nil, nil, nil, nil)
 	h.concurrencyHelper = NewConcurrencyHelper(concurrency, SSEPingFormatNone, 0)
-	return &capabilityHarness{h: h, repo: repo}
+	return &capabilityHarness{h: h, repo: repo, usage: usage}
 }
 
 func (hs *capabilityHarness) run(t *testing.T, route string, stream bool) *httptest.ResponseRecorder {
@@ -238,6 +259,48 @@ func TestOpenAICapabilityFailover_ExhaustedResponse(t *testing.T) {
 				require.Equal(t, tt.message, gjson.Get(body, "error.message").String())
 				require.Empty(t, hs.repo.recorded())
 			})
+		}
+	}
+}
+
+func TestResponsesToolsChatOnlyRecovery(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			for _, tc := range []struct {
+				name              string
+				failure           capabilityFailure
+				failOnce, allFail bool
+				want              []int64
+				status            int
+			}{
+				{"same account succeeds", capabilityChatOnly, true, false, []int64{41, 41}, 200},
+				{"switch succeeds", capabilityChatOnly, false, false, []int64{41, 41, 42}, 200},
+				{"all accounts reject", capabilityChatOnly, false, true, []int64{41, 41, 42}, 400},
+				{"ordinary 400", capabilityBadParam, false, false, []int64{41}, 400},
+			} {
+				t.Run(fmt.Sprintf("%s/stream=%t/passthrough=%t", tc.name, stream, passthrough), func(t *testing.T) {
+					u := &capabilityUpstream{failure: tc.failure, failOnce: tc.failOnce, failing: map[int64]bool{41: true, 42: tc.allFail}}
+					hs := newCapabilityHarness(t, u, passthrough)
+					w := hs.run(t, "responses", stream)
+					require.Equal(t, tc.want, u.ids())
+					require.Equal(t, tc.status, w.Code, w.Body.String())
+					require.Empty(t, hs.repo.recorded())
+					if tc.failure == capabilityChatOnly {
+						require.Equal(t, u.bodies[0], u.bodies[1])
+					}
+					if tc.status == 200 {
+						require.Contains(t, w.Body.String(), "healthy account answered")
+						require.NotContains(t, w.Body.String(), "only supports")
+						require.Len(t, hs.usage.rows, 1)
+						require.Equal(t, tc.want[len(tc.want)-1], hs.usage.rows[0].AccountID)
+					} else {
+						require.Empty(t, hs.usage.rows)
+						if tc.allFail {
+							require.Contains(t, w.Body.String(), "only supports Chat Completions")
+						}
+					}
+				})
+			}
 		}
 	}
 }

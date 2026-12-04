@@ -6,10 +6,11 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
-// 下面三类上游错误只说明「这个号接不住这次请求」，和 openai_context_window_failover.go 的超窗口
+// 下面几类上游错误只说明「这个号接不住这次请求」，和 openai_context_window_failover.go 的超窗口
 // 同一个处理方式：换同组里还没试过的号，全部用尽才把错误回给客户端；不同号重试、不冷却、
 // 不进临时不可调度、不计入调度失败和 API key 健康熔断。
 //
@@ -19,11 +20,13 @@ import (
 //     没被试到，模型挂了 2 小时。
 //   - tool_choice 违规：codebot 偶发回 502 "... response violates tool_choice"（也可能是流内
 //     response.failed），换号通常就能成功，跟账号健康无关。
+//   - Responses 工具调用遇到 Chat-only 账号：中转可能在请求间轮换其内部账号。
 //   - Cloudflare 403 "error code: 1010"：纯文本、按请求/边缘节点拦截，同一个号其它请求都正常。
 const (
-	openAIModelUnsupportedReason    = GatewayFailureReason("openai_model_unsupported")
-	openAIToolChoiceViolationReason = GatewayFailureReason("openai_tool_choice_violation")
-	openAIEdgeBlockedReason         = GatewayFailureReason("openai_edge_blocked")
+	openAIModelUnsupportedReason       = GatewayFailureReason("openai_model_unsupported")
+	openAIToolChoiceViolationReason    = GatewayFailureReason("openai_tool_choice_violation")
+	OpenAIResponsesToolsChatOnlyReason = GatewayFailureReason("openai_responses_tools_chat_only")
+	openAIEdgeBlockedReason            = GatewayFailureReason("openai_edge_blocked")
 )
 
 const (
@@ -55,7 +58,7 @@ func (e *UpstreamFailoverError) IsOpenAIAccountCapabilityMiss() bool {
 		return false
 	}
 	switch e.Reason {
-	case openAIModelUnsupportedReason, openAIToolChoiceViolationReason, openAIEdgeBlockedReason:
+	case openAIModelUnsupportedReason, openAIToolChoiceViolationReason, openAIEdgeBlockedReason, OpenAIResponsesToolsChatOnlyReason:
 		return true
 	}
 	return false
@@ -135,4 +138,46 @@ func openAICapabilityClientMessage(upstreamMsg string, body []byte, fallback str
 		}
 	}
 	return fallback
+}
+
+// A relay may pick a different backing account for an identical request. Replay
+// once inside the current forwarding loop, then let the group scheduler switch.
+func recoverResponsesToolsChatOnly(c *gin.Context, account *Account, resp *http.Response, body []byte) (retry bool, failover *UpstreamFailoverError) {
+	if resp.StatusCode != http.StatusBadRequest || c == nil || c.Request == nil || c.Request.Method != http.MethodPost ||
+		!strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") || c.Writer.Written() || c.Request.Context().Err() != nil || RecoveryBudgetExpired(c) {
+		return false, nil
+	}
+	if gjson.GetBytes(body, "error.type").String() != "invalid_request_error" {
+		return false, nil
+	}
+	msg := gjson.GetBytes(body, "error.message").String()
+	if !strings.Contains(strings.ToLower(msg), "requires responses for tool calls; this account only supports chat completions") {
+		return false, nil
+	}
+	const replayKey = "openai_responses_tools_chat_only_replayed"
+	replay := !c.GetBool(replayKey)
+	kind := "failover"
+	if replay {
+		c.Set(replayKey, true)
+		kind = "same_account_retry"
+	}
+	msg = sanitizeUpstreamErrorMessage(msg)
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		Platform:           account.Platform,
+		AccountID:          account.ID,
+		AccountName:        account.Name,
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Passthrough:        account.IsOpenAIPassthroughEnabled(),
+		UpstreamStatusCode: resp.StatusCode,
+		UpstreamRequestID:  opsUpstreamRequestID(account, resp.Header),
+		Kind:               kind,
+		Message:            msg,
+	})
+	if replay {
+		return true, nil
+	}
+	err := &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body, ResponseHeaders: resp.Header.Clone()}
+	markOpenAIAccountCapabilityMiss(err, OpenAIResponsesToolsChatOnlyReason, resp.StatusCode, msg)
+	return false, err
 }

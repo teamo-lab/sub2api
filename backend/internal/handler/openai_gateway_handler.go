@@ -3578,6 +3578,11 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 	upstreamMsg := service.ExtractUpstreamErrorMessage(responseBody)
 	service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
 
+	if failoverErr.Reason == service.OpenAIResponsesToolsChatOnlyReason {
+		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
+		return
+	}
+
 	// 所有号的窗口都不够：保留上游文案和 context_length_exceeded，客户端据此压缩上下文。
 	if failoverErr.IsOpenAIContextWindowExceeded() {
 		h.handleStreamingAwareErrorWithCode(c, failoverErr.ClientStatusCode, "invalid_request_error", "context_length_exceeded", failoverErr.ClientMessage, streamStarted, false)

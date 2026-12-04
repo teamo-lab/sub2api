@@ -4,7 +4,9 @@ package service
 
 import (
 	"context"
+	"github.com/gin-gonic/gin"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -186,4 +188,37 @@ func TestHandleUpstreamError_OpenAICloudflare403DoesNotPenalizeAccount(t *testin
 	h = newOpenAI403TestHarness(t, 803, 1)
 	require.True(t, h.handle(`{"error":{"message":"insufficient quota","type":"insufficient_quota"}}`))
 	require.Equal(t, 1, h.repo.tempCalls)
+}
+
+func TestResponsesToolsChatOnlyReplayGuards(t *testing.T) {
+	const errMsg = `some-model requires Responses for tool calls; this account only supports Chat Completions`
+	const upstreamBody = `{"error":{"type":"invalid_request_error","message":"` + errMsg + `"}}`
+	for _, tc := range []struct {
+		name, path, body   string
+		status             int
+		written, cancelled bool
+	}{
+		{"wrong endpoint", "/v1/chat/completions", upstreamBody, 400, false, false},
+		{"wrong status", "/v1/responses", upstreamBody, 403, false, false},
+		{"wrong error type", "/v1/responses", `{"error":{"type":"api_error","message":"` + errMsg + `"}}`, 400, false, false},
+		{"request echo", "/v1/responses", `{"error":{"type":"invalid_request_error","message":"invalid argument"},"input":"` + errMsg + `"}`, 400, false, false},
+		{"output committed", "/v1/responses", upstreamBody, 400, true, false},
+		{"client gone", "/v1/responses", upstreamBody, 400, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil).WithContext(ctx)
+			if tc.cancelled {
+				cancel()
+			}
+			if tc.written {
+				c.Writer.WriteHeaderNow()
+			}
+			retry, err := recoverResponsesToolsChatOnly(c, &Account{}, &http.Response{StatusCode: tc.status}, []byte(tc.body))
+			require.False(t, retry)
+			require.Nil(t, err)
+		})
+	}
 }
