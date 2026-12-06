@@ -71,7 +71,12 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
-	res, err := h.geminiCompatService.ForwardAIStudioGET(c.Request.Context(), account, "/v1beta/models")
+	query, err := service.ParseGeminiListModelsQuery(c.Query("pageSize"), c.Query("pageToken"))
+	if err != nil {
+		googleError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := h.geminiCompatService.ForwardListModelsWithQuery(c.Request.Context(), account, query)
 	if err != nil {
 		googleError(c, http.StatusBadGateway, err.Error())
 		return

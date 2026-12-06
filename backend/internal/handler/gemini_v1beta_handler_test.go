@@ -3,11 +3,16 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -15,6 +20,58 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+type geminiPageAccountRepo struct{ service.AccountRepository }
+
+func (geminiPageAccountRepo) ListSchedulableByGroupIDAndPlatforms(context.Context, int64, []string) ([]service.Account, error) {
+	return []service.Account{{ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "pool-key", "base_url": "https://relay.example.com/gateway?tenant=alpha"}}}, nil
+}
+
+type geminiPageUpstream struct {
+	service.HTTPUpstream
+	requests []*http.Request
+}
+
+func (upstream *geminiPageUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	upstream.requests = append(upstream.requests, req)
+	body := `{"models":[{"name":"models/first"}],"nextPageToken":"abc+/=="}`
+	if req.URL.Query().Get("pageToken") == "abc+/==" {
+		body = `{"models":[{"name":"models/second"}]}`
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestGeminiV1BetaListModels_Pagination(t *testing.T) {
+	upstream := &geminiPageUpstream{}
+	handler := &GatewayHandler{geminiCompatService: service.NewGeminiMessagesCompatService(geminiPageAccountRepo{}, nil, nil, nil, nil, nil, upstream, nil, &config.Config{})}
+	groupID := int64(45)
+	list := func(query string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v1beta/models?"+query, nil)
+		ctx.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: service.PlatformGemini}})
+		handler.GeminiV1BetaListModels(ctx)
+		return rec
+	}
+	first := list("pageSize=0")
+	require.Equal(t, http.StatusOK, first.Code)
+	var page struct {
+		NextPageToken string `json:"nextPageToken"`
+	}
+	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &page))
+	require.NotEmpty(t, page.NextPageToken)
+	second := list("pageSize=1&key=client-key&alt=json&pageToken=" + url.QueryEscape(page.NextPageToken))
+	require.Equal(t, http.StatusOK, second.Code)
+	require.JSONEq(t, `{"models":[{"name":"models/second"}]}`, second.Body.String())
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, url.Values{"tenant": {"alpha"}}, upstream.requests[0].URL.Query())
+	require.Equal(t, "/gateway/v1beta/models", upstream.requests[1].URL.Path)
+	require.Equal(t, url.Values{"tenant": {"alpha"}, "pageSize": {"1"}, "pageToken": {page.NextPageToken}}, upstream.requests[1].URL.Query())
+	for _, query := range []string{"pageSize=-1", "pageSize=abc", "pageToken=bad%0Atoken", "pageToken=" + strings.Repeat("x", 4097)} {
+		require.Equal(t, http.StatusBadRequest, list(query).Code)
+	}
+	require.Len(t, upstream.requests, 2)
+}
 
 func TestGeminiV1BetaListModels_CustomGroupListUsesNativeResponse(t *testing.T) {
 	gin.SetMode(gin.TestMode)

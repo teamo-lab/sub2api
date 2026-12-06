@@ -15,6 +15,7 @@ import (
 	"math"
 	mathrand "math/rand"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -3056,6 +3057,18 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 //
 // This is used to support Gemini SDKs that call models listing endpoints before generation.
 func (s *GeminiMessagesCompatService) ForwardAIStudioGET(ctx context.Context, account *Account, path string) (*UpstreamHTTPResult, error) {
+	return s.forwardAIStudioGET(ctx, account, path, nil)
+}
+
+func (s *GeminiMessagesCompatService) ForwardListModelsWithQuery(ctx context.Context, account *Account, query GeminiListModelsQuery) (*UpstreamHTTPResult, error) {
+	values, err := query.toURLValues()
+	if err != nil {
+		return nil, err
+	}
+	return s.forwardAIStudioGET(ctx, account, "/v1beta/models", values)
+}
+
+func (s *GeminiMessagesCompatService) forwardAIStudioGET(ctx context.Context, account *Account, path string, query url.Values) (*UpstreamHTTPResult, error) {
 	if account == nil {
 		return nil, errors.New("account is nil")
 	}
@@ -3073,6 +3086,20 @@ func (s *GeminiMessagesCompatService) ForwardAIStudioGET(ctx context.Context, ac
 		return nil, err
 	}
 	fullURL := strings.TrimRight(normalizedBaseURL, "/") + path
+	if path == "/v1beta/models" {
+		endpoint, err := url.Parse(normalizedBaseURL)
+		if err != nil {
+			return nil, err
+		}
+		endpoint.Path = strings.TrimRight(endpoint.Path, "/") + path
+		endpoint.RawPath, endpoint.Fragment, endpoint.ForceQuery = "", "", false
+		params := endpoint.Query()
+		for key := range query {
+			params.Set(key, query.Get(key))
+		}
+		endpoint.RawQuery = params.Encode()
+		fullURL = endpoint.String()
+	}
 
 	var proxyURL string
 	if account.ProxyID != nil && account.Proxy != nil {
