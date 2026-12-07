@@ -238,6 +238,29 @@ func geminiResponseToResponses(
 	resp := apicompat.AnthropicToResponsesResponseWithOptions(anthropicResp, apicompat.AnthropicToResponsesOptions{
 		ThinkingSignatureAsEncryptedContent: client.signToolCall != nil,
 	})
+	if groundingInfo := extractGeminiGroundingMetadata(geminiResp); groundingInfo != nil {
+		for i := range resp.Output {
+			item := &resp.Output[i]
+			if item.Type != "message" {
+				continue
+			}
+			texts := make([]string, len(item.Content))
+			for j, part := range item.Content {
+				if part.Type == "output_text" {
+					texts[j] = part.Text
+				}
+			}
+			for j, group := range groundingInfo.splitTextCitations(texts) {
+				if group != nil {
+					item.Content[j].Annotations = geminiGroundingToResponsesAnnotations(group, texts[j])
+				}
+			}
+		}
+		if wsItems := geminiGroundingToResponsesWebSearchItems(groundingInfo); len(wsItems) > 0 {
+			resp.Output = append(wsItems, resp.Output...)
+		}
+	}
+
 	resp.Model = originalModel
 	return resp, usage, nil
 }

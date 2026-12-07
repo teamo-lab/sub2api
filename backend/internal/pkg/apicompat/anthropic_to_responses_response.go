@@ -287,6 +287,77 @@ func ResponsesEventToSSE(evt ResponsesStreamEvent) (string, error) {
 
 // --- internal handlers ---
 
+func (state *AnthropicEventToResponsesState) AppendTextAnnotations(outputIndex, contentIndex int, annotations []ResponsesAnnotation) []ResponsesStreamEvent {
+	var content []ResponsesContentPart
+	var itemID string
+	switch {
+	case outputIndex == state.OutputIndex && state.CurrentItemType == "message":
+		content, itemID = state.CurrentContent, state.CurrentItemID
+	case outputIndex >= 0 && outputIndex < len(state.Outputs) && state.Outputs[outputIndex].Type == "message":
+		content, itemID = state.Outputs[outputIndex].Content, state.Outputs[outputIndex].ID
+	default:
+		return nil
+	}
+	if contentIndex < 0 || contentIndex >= len(content) || content[contentIndex].Type != "output_text" {
+		return nil
+	}
+	part := &content[contentIndex]
+	var events []ResponsesStreamEvent
+	for _, annotation := range annotations {
+		index := len(part.Annotations)
+		part.Annotations = append(part.Annotations, annotation)
+		events = append(events, makeResponsesEvent(state, "response.output_text.annotation.added", &ResponsesStreamEvent{ItemID: itemID, OutputIndex: outputIndex, ContentIndex: contentIndex, AnnotationIndex: index, Annotation: &annotation}))
+	}
+	return events
+}
+
+// EmitWebSearchCall closes any currently open output item, emits the lifecycle
+// events for a completed web_search_call output item, and records it in Outputs.
+func (state *AnthropicEventToResponsesState) EmitWebSearchCall(item ResponsesOutput) []ResponsesStreamEvent {
+	if state == nil {
+		return nil
+	}
+	var events []ResponsesStreamEvent
+	events = append(events, closeCurrentResponsesItem(state)...)
+
+	if item.Type == "" {
+		item.Type = "web_search_call"
+	}
+	if item.ID == "" {
+		item.ID = generateItemID()
+	}
+	item.Status = "completed"
+	outputIdx := state.OutputIndex
+
+	inProgressItem := item
+	inProgressItem.Status = "in_progress"
+	events = append(events, makeResponsesEvent(state, "response.output_item.added", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		Item:        &inProgressItem,
+	}))
+	events = append(events, makeResponsesEvent(state, "response.web_search_call.in_progress", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		ItemID:      item.ID,
+	}))
+	events = append(events, makeResponsesEvent(state, "response.web_search_call.searching", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		ItemID:      item.ID,
+	}))
+	events = append(events, makeResponsesEvent(state, "response.web_search_call.completed", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		ItemID:      item.ID,
+	}))
+	doneItem := item
+	events = append(events, makeResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
+		OutputIndex: outputIdx,
+		Item:        &doneItem,
+	}))
+
+	state.Outputs = append(state.Outputs, item)
+	state.OutputIndex++
+	return events
+}
+
 func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	if evt.Message != nil {
 		state.ResponseID = evt.Message.ID

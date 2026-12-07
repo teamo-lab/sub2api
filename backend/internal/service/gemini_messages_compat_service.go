@@ -1166,7 +1166,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	if req.Stream {
 		sniffer := newGeminiUsageSniffer(resp.Body, account.Type == AccountTypeOAuth)
 		resp.Body = sniffer
-		streamRes, err := s.handleStreamingResponse(c, resp, startTime, originalModel)
+		search := gjson.GetBytes(geminiReq, `tools.#(googleSearch)`).Exists()
+		streamRes, err := s.handleStreamingResponse(c, resp, startTime, originalModel, search)
 		if err != nil {
 			return nil, err
 		}
@@ -2257,7 +2258,7 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	return usage, nil
 }
 
-func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*geminiStreamResult, error) {
+func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, search ...bool) (*geminiStreamResult, error) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
@@ -2305,12 +2306,45 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	// 只在 openToolIndex >= 0 时有意义，开新块时重新赋值。
 	openToolCallID := ""
 	openToolArgsIsString := false
+	var grounding geminiGroundingAccumulator
 	seenToolJSON := ""
 
+	var pending bytes.Buffer
+	type stopPosition struct{ index, offset int }
+	var stops []stopPosition
+	var textLengths []int
+	track := len(search) > 0 && search[0]
+	flushPending := func() {
+		if pending.Len() > 0 {
+			_, _ = pending.WriteTo(c.Writer)
+		}
+		stops = nil
+	}
+	emit := func(kind string, body map[string]any) {
+		index := body["index"].(int)
+		if delta, ok := body["delta"].(map[string]any); ok && delta["type"] == "text_delta" {
+			for len(textLengths) <= index {
+				textLengths = append(textLengths, 0)
+			}
+			textLengths[index] += len(stringValueOf(delta["text"]))
+		}
+		if kind == "content_block_stop" && index < len(textLengths) && textLengths[index] > 0 && (track || grounding.Raw() != nil) {
+			stops = append(stops, stopPosition{index, pending.Len()})
+		}
+		if len(stops) == 0 {
+			writeSSE(c.Writer, kind, body)
+			return
+		}
+		writeSSE(&pending, kind, body)
+		if pending.Len() > 1<<20 {
+			flushPending()
+		}
+	}
 	reader := bufio.NewReader(resp.Body)
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
+			flushPending()
 			if endGeminiStreamOnWatchdogCut(c, err, geminiStreamCutFrameMessages) {
 				return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, cut: true}, nil
 			}
@@ -2347,6 +2381,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			continue
 		}
 
+		grounding.Observe(geminiResp)
 		if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 			finishReason = fr
 		}
@@ -2356,7 +2391,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			if text, ok := part["text"].(string); ok && text != "" && geminiPartIsThought(part) {
 				// thought 片段（思考摘要）走 thinking 块，不能混进 text 块变成正文。
 				if openToolIndex >= 0 {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
+					emit("content_block_stop", map[string]any{
 						"type":  "content_block_stop",
 						"index": openToolIndex,
 					})
@@ -2373,7 +2408,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 				if openBlockType != "thinking" {
 					if openBlockIndex >= 0 {
-						writeSSE(c.Writer, "content_block_stop", map[string]any{
+						emit("content_block_stop", map[string]any{
 							"type":  "content_block_stop",
 							"index": openBlockIndex,
 						})
@@ -2381,7 +2416,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					openBlockType = "thinking"
 					openBlockIndex = nextBlockIndex
 					nextBlockIndex++
-					writeSSE(c.Writer, "content_block_start", map[string]any{
+					emit("content_block_start", map[string]any{
 						"type":  "content_block_start",
 						"index": openBlockIndex,
 						"content_block": map[string]any{
@@ -2395,7 +2430,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
-				writeSSE(c.Writer, "content_block_delta", map[string]any{
+				emit("content_block_delta", map[string]any{
 					"type":  "content_block_delta",
 					"index": openBlockIndex,
 					"delta": map[string]any{
@@ -2415,7 +2450,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 				// text block starts, emitting overlapping Anthropic content
 				// blocks that violate the SSE contract.
 				if openToolIndex >= 0 {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
+					emit("content_block_stop", map[string]any{
 						"type":  "content_block_stop",
 						"index": openToolIndex,
 					})
@@ -2432,7 +2467,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 				if openBlockType != "text" {
 					if openBlockIndex >= 0 {
-						writeSSE(c.Writer, "content_block_stop", map[string]any{
+						emit("content_block_stop", map[string]any{
 							"type":  "content_block_stop",
 							"index": openBlockIndex,
 						})
@@ -2440,7 +2475,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					openBlockType = "text"
 					openBlockIndex = nextBlockIndex
 					nextBlockIndex++
-					writeSSE(c.Writer, "content_block_start", map[string]any{
+					emit("content_block_start", map[string]any{
 						"type":  "content_block_start",
 						"index": openBlockIndex,
 						"content_block": map[string]any{
@@ -2454,7 +2489,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
-				writeSSE(c.Writer, "content_block_delta", map[string]any{
+				emit("content_block_delta", map[string]any{
 					"type":  "content_block_delta",
 					"index": openBlockIndex,
 					"delta": map[string]any{
@@ -2475,7 +2510,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 				// Close any open text block before tool_use.
 				if openBlockIndex >= 0 {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
+					emit("content_block_stop", map[string]any{
 						"type":  "content_block_stop",
 						"index": openBlockIndex,
 					})
@@ -2485,7 +2520,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 				// 只有确实是同一个调用的分片（同 id，或字符串分片）才续写当前块；同名的并行调用各开一块。
 				if openToolIndex >= 0 && !geminiFunctionCallContinuesOpenTool(fc, openToolName, openToolCallID, openToolArgsIsString, seenToolJSON) {
-					writeSSE(c.Writer, "content_block_stop", map[string]any{
+					emit("content_block_stop", map[string]any{
 						"type":  "content_block_stop",
 						"index": openToolIndex,
 					})
@@ -2503,7 +2538,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					nextBlockIndex++
 					sawToolUse = true
 
-					writeSSE(c.Writer, "content_block_start", map[string]any{
+					emit("content_block_start", map[string]any{
 						"type":  "content_block_start",
 						"index": openToolIndex,
 						"content_block": map[string]any{
@@ -2532,7 +2567,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 				delta, newSeen := computeGeminiSnapshotDelta(seenToolJSON, argsJSONText)
 				seenToolJSON = newSeen
 				if delta != "" {
-					writeSSE(c.Writer, "content_block_delta", map[string]any{
+					emit("content_block_delta", map[string]any{
 						"type":  "content_block_delta",
 						"index": openToolIndex,
 						"delta": map[string]any{
@@ -2555,17 +2590,54 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		}
 	}
 
+	groundingInfo := grounding.Build()
+
 	if openBlockIndex >= 0 {
-		writeSSE(c.Writer, "content_block_stop", map[string]any{
+		emit("content_block_stop", map[string]any{
 			"type":  "content_block_stop",
 			"index": openBlockIndex,
 		})
 	}
 	if openToolIndex >= 0 {
-		writeSSE(c.Writer, "content_block_stop", map[string]any{
+		emit("content_block_stop", map[string]any{
 			"type":  "content_block_stop",
 			"index": openToolIndex,
 		})
+	}
+
+	if len(stops) > 0 {
+		texts := make([]string, len(textLengths))
+		position := 0
+		for index, size := range textLengths {
+			texts[index] = seenText[position : position+size]
+			position += size
+		}
+		groups := groundingInfo.splitTextCitations(texts)
+		wire := pending.Bytes()
+		offset := 0
+		for _, stop := range stops {
+			_, _ = c.Writer.Write(wire[offset:stop.offset])
+			offset = stop.offset
+			for _, citation := range geminiGroundingToAnthropicCitations(groups[stop.index]) {
+				writeSSE(c.Writer, "content_block_delta", map[string]any{"type": "content_block_delta", "index": stop.index, "delta": map[string]any{"type": "citations_delta", "citation": citation}})
+			}
+		}
+		_, _ = c.Writer.Write(wire[offset:])
+	}
+	if groundingInfo != nil {
+		for _, block := range geminiGroundingToAnthropicBlocks(groundingInfo) {
+			idx := nextBlockIndex
+			nextBlockIndex++
+			writeSSE(c.Writer, "content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         idx,
+				"content_block": block,
+			})
+			writeSSE(c.Writer, "content_block_stop", map[string]any{
+				"type":  "content_block_stop",
+				"index": idx,
+			})
+		}
 	}
 
 	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
@@ -2654,6 +2726,7 @@ func collectGeminiSSE(body io.Reader, isOAuth bool) (map[string]any, *ClaudeUsag
 	reader := bufio.NewReader(body)
 
 	var last map[string]any
+	var grounding geminiGroundingAccumulator
 	var lastWithParts map[string]any
 	var collectedTextParts []string    // Collect all answer text parts for aggregation
 	var collectedThoughtParts []string // thought（思考摘要）片段单独收集，不能并进正文
@@ -2668,7 +2741,7 @@ func collectGeminiSSE(body io.Reader, isOAuth bool) (map[string]any, *ClaudeUsag
 				switch payload {
 				case "", "[DONE]":
 					if payload == "[DONE]" {
-						return mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts, collectedThoughtParts), usage, nil
+						return attachGeminiGroundingMetadata(mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts, collectedThoughtParts), grounding.Raw()), usage, nil
 					}
 				default:
 					var parsed map[string]any
@@ -2685,6 +2758,7 @@ func collectGeminiSSE(body io.Reader, isOAuth bool) (map[string]any, *ClaudeUsag
 					}
 					if parsed != nil {
 						last = parsed
+						grounding.Observe(parsed)
 						if u := extractGeminiUsage(rawBytes); u != nil {
 							usage = u
 						}
@@ -2714,7 +2788,7 @@ func collectGeminiSSE(body io.Reader, isOAuth bool) (map[string]any, *ClaudeUsag
 		}
 	}
 
-	return mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts, collectedThoughtParts), usage, nil
+	return attachGeminiGroundingMetadata(mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts, collectedThoughtParts), grounding.Raw()), usage, nil
 }
 
 func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) map[string]any {
@@ -3200,6 +3274,29 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 					}
 				}
 			}
+		}
+	}
+
+	if groundingInfo := extractGeminiGroundingMetadata(geminiResp); groundingInfo != nil {
+		texts := make([]string, len(contentBlocks))
+		for i, raw := range contentBlocks {
+			block, _ := raw.(map[string]any)
+			if block["type"] == "text" {
+				texts[i], _ = block["text"].(string)
+			}
+		}
+		for i, group := range groundingInfo.splitTextCitations(texts) {
+			if group != nil {
+				contentBlocks[i].(map[string]any)["citations"] = geminiGroundingToAnthropicCitations(group)
+			}
+		}
+		if searchBlocks := geminiGroundingToAnthropicBlocks(groundingInfo); len(searchBlocks) > 0 {
+			prefixed := make([]any, 0, len(searchBlocks)+len(contentBlocks))
+			for _, sb := range searchBlocks {
+				prefixed = append(prefixed, sb)
+			}
+			prefixed = append(prefixed, contentBlocks...)
+			contentBlocks = prefixed
 		}
 	}
 
@@ -3924,9 +4021,21 @@ func extractClaudeContentText(v any) string {
 			if !ok {
 				continue
 			}
-			if pm["type"] == "text" {
+			switch pm["type"] {
+			case "text":
 				if text, ok := pm["text"].(string); ok {
 					_, _ = sb.WriteString(text)
+				}
+			case "document":
+				if source, ok := pm["source"].(map[string]any); ok {
+					if sourceType, _ := source["type"].(string); sourceType == "text" {
+						if data, ok := source["data"].(string); ok && data != "" {
+							if sb.Len() > 0 {
+								_, _ = sb.WriteString("\n")
+							}
+							_, _ = sb.WriteString(data)
+						}
+					}
 				}
 			}
 		}

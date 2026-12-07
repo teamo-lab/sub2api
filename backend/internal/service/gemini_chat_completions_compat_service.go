@@ -46,6 +46,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 
 	// 历史里的思考回放不能变成正文里的 <thinking> 喂给 Gemini（见 gemini_chat_reasoning_replay.go）。
 	stripChatReasoningReplayForGemini(&ccReq)
+	normalizeGeminiChatSearch(&ccReq)
 
 	client := &geminiOpenAICompatClient{originalBody: body, includeUsage: includeUsage}
 	// 按号灰度：开了直转的号，chat 请求一步转成 Gemini，不再借道 Responses、Claude（见 gemini_chat_direct_request.go）。
@@ -753,11 +754,10 @@ func geminiResponseToChatCompletions(
 	rawData []byte,
 	usageOverride *ClaudeUsage,
 ) (*apicompat.ChatCompletionsResponse, *ClaudeUsage, error) {
-	anthropicResp, usage, err := geminiResponseToAnthropic(geminiResp, originalModel, rawData, usageOverride, nil)
+	responsesResp, usage, err := geminiResponseToResponses(geminiResp, originalModel, rawData, usageOverride, &geminiOpenAICompatClient{})
 	if err != nil {
 		return nil, nil, err
 	}
-	responsesResp := apicompat.AnthropicToResponsesResponse(anthropicResp)
 	return apicompat.ResponsesToChatCompletions(responsesResp, originalModel), usage, nil
 }
 
@@ -815,6 +815,7 @@ func writeGeminiOpenAICompatJSON(c *gin.Context, clientResp any, client *geminiO
 type geminiAnthropicEventSink interface {
 	// emit 写出一个事件，返回 true 表示客户端已断开。
 	emit(evt *apicompat.AnthropicStreamEvent) bool
+	writeEvents([]apicompat.ResponsesStreamEvent) bool
 	// finish 在 message_stop 之后写出协议要求的收尾帧，返回 true 表示客户端已断开。
 	finish() bool
 }
@@ -839,7 +840,11 @@ func (k *geminiChatEventSink) writeChunk(chunk apicompat.ChatCompletionsChunk) b
 }
 
 func (k *geminiChatEventSink) emit(evt *apicompat.AnthropicStreamEvent) bool {
-	for _, resEvt := range apicompat.AnthropicEventToResponsesEvents(evt, k.anth) {
+	return k.writeEvents(apicompat.AnthropicEventToResponsesEvents(evt, k.anth))
+}
+
+func (k *geminiChatEventSink) writeEvents(events []apicompat.ResponsesStreamEvent) bool {
+	for _, resEvt := range events {
 		for _, chunk := range apicompat.ResponsesEventToChatChunks(&resEvt, k.cc) {
 			if k.writeChunk(chunk) {
 				return true
@@ -988,6 +993,7 @@ func (s *GeminiMessagesCompatService) streamGeminiAsAnthropicEvents(
 	var usage ClaudeUsage
 	var firstTokenMs *int
 	firstChunk := true
+	var grounding geminiGroundingAccumulator
 	emitAnthropicEvent := sink.emit
 
 	messageID := generateAnthropicMsgID()
@@ -1079,6 +1085,7 @@ func (s *GeminiMessagesCompatService) streamGeminiAsAnthropicEvents(
 
 					var geminiResp map[string]any
 					if err := json.Unmarshal(rawBytes, &geminiResp); err == nil {
+						grounding.Observe(geminiResp)
 						if firstChunk {
 							firstChunk = false
 							ms := int(time.Since(startTime).Milliseconds())
@@ -1317,6 +1324,16 @@ func (s *GeminiMessagesCompatService) streamGeminiAsAnthropicEvents(
 	}
 	if closeOpenTool() {
 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
+	}
+
+	info := grounding.Build()
+	if info != nil && sink.writeEvents(geminiStreamCitationEvents(info, anthState)) {
+		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
+	}
+	for _, item := range geminiGroundingToResponsesWebSearchItems(info) {
+		if sink.writeEvents(anthState.EmitWebSearchCall(item)) {
+			return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
+		}
 	}
 
 	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)

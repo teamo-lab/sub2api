@@ -278,6 +278,19 @@ func chatContentMediaParts(raw json.RawMessage) []any {
 	return out
 }
 
+func normalizeGeminiChatSearch(req *apicompat.ChatCompletionsRequest) {
+	hasSearch := false
+	for index := range req.Tools {
+		if req.Tools[index].Type == "web_search_preview" || req.Tools[index].Type == "web_search" {
+			req.Tools[index].Type = "web_search"
+			hasSearch = true
+		}
+	}
+	if !hasSearch && strings.HasPrefix(strings.TrimSpace(string(req.WebSearchOptions)), "{") {
+		req.Tools = append(req.Tools, apicompat.ChatTool{Type: "web_search"})
+	}
+}
+
 // chatUserContentToGeminiParts 转 user（及中途 system）内容：字符串原样保留（含空白）；数组按顺序转，
 // 多个片段时去掉纯空白文本（和旧链路一致）。
 func chatUserContentToGeminiParts(raw json.RawMessage) ([]any, error) {

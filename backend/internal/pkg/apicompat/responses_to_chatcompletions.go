@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------------------
@@ -30,6 +31,8 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 		ServiceTier: resp.ServiceTier,
 	}
 
+	var annotations []ChatAnnotation
+	textRuneOffset := 0
 	var contentText string
 	var reasoningText string
 	var toolCalls []ChatToolCall
@@ -39,7 +42,13 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 		case "message":
 			for _, part := range item.Content {
 				if part.Type == "output_text" && part.Text != "" {
+					for _, ann := range part.Annotations {
+						if chatAnn, ok := responsesAnnotationToChat(ann, textRuneOffset); ok {
+							annotations = append(annotations, chatAnn)
+						}
+					}
 					contentText += part.Text
+					textRuneOffset += len([]rune(part.Text))
 				}
 			}
 		case "function_call":
@@ -65,6 +74,9 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 	msg := ChatMessage{Role: "assistant"}
 	if len(toolCalls) > 0 {
 		msg.ToolCalls = toolCalls
+	}
+	if len(annotations) > 0 {
+		msg.Annotations = annotations
 	}
 	if contentText != "" {
 		raw, _ := json.Marshal(contentText)
@@ -127,7 +139,9 @@ type ResponsesEventToChatState struct {
 	IncludeUsage bool
 	Usage        *ChatUsage
 
-	toolCalls responsesToolCallTracker // Responses 工具调用 → Chat tool_calls index 与已发参数
+	textRuneCount int
+	textOffsets   map[[2]int]int
+	toolCalls     responsesToolCallTracker // Responses 工具调用 → Chat tool_calls index 与已发参数
 }
 
 // NewResponsesEventToChatState returns an initialised stream state.
@@ -144,7 +158,17 @@ func ResponsesEventToChatChunks(evt *ResponsesStreamEvent, state *ResponsesEvent
 	switch evt.Type {
 	case "response.created":
 		return resToChatHandleCreated(evt, state)
+	case "response.output_text.annotation.added":
+		return resToChatHandleTextAnnotationAdded(evt, state)
 	case "response.output_text.delta":
+		if state.textOffsets == nil {
+			state.textOffsets = make(map[[2]int]int)
+		}
+		key := [2]int{evt.OutputIndex, evt.ContentIndex}
+		if _, exists := state.textOffsets[key]; !exists {
+			state.textOffsets[key] = state.textRuneCount
+		}
+		state.textRuneCount += utf8.RuneCountInString(evt.Delta)
 		return resToChatHandleTextDelta(evt, state)
 	case "response.output_item.added":
 		return resToChatHandleOutputItemAdded(evt, state)
@@ -644,4 +668,38 @@ func (a *BufferedResponseAccumulator) SupplementResponseOutput(resp *ResponsesRe
 		return
 	}
 	resp.Output = a.BuildOutput()
+}
+
+func resToChatHandleTextAnnotationAdded(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
+	if evt == nil || evt.Annotation == nil {
+		return nil
+	}
+	chatAnn, ok := responsesAnnotationToChat(*evt.Annotation, state.textOffsets[[2]int{evt.OutputIndex, evt.ContentIndex}])
+	if !ok {
+		return nil
+	}
+	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
+		Annotations: []ChatAnnotation{chatAnn},
+	})}
+}
+
+func responsesAnnotationToChat(ann ResponsesAnnotation, runeOffset int) (ChatAnnotation, bool) {
+	if ann.Type != "url_citation" || strings.TrimSpace(ann.URL) == "" {
+		return ChatAnnotation{}, false
+	}
+	startIdx := ann.StartIndex
+	endIdx := ann.EndIndex
+	if runeOffset > 0 && (startIdx > 0 || endIdx > 0) {
+		startIdx += runeOffset
+		endIdx += runeOffset
+	}
+	return ChatAnnotation{
+		Type: "url_citation",
+		URLCitation: &ChatURLCitation{
+			URL:        ann.URL,
+			Title:      ann.Title,
+			StartIndex: startIdx,
+			EndIndex:   endIdx,
+		},
+	}, true
 }
