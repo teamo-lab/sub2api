@@ -161,7 +161,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 			addedIncludeThoughts = true
 		}
 	}
-	geminiReq = applyGeminiThinkingConfig(ensureGeminiFunctionCallThoughtSignatures(geminiReq), thinkingConfig)
+	geminiReq = applyGeminiThinkingConfig(ensureGeminiFunctionCallThoughtSignatures(dropGeminiForcedToolChoiceFor(account, originalModel, geminiReq)), thinkingConfig)
 	geminiReq = applyGeminiCompatResponseFormat(geminiReq, originalChatBody, client.responses, mappedModel)
 	// 已知要求显式开启「内置工具 + 函数调用」的号，搜索和函数同时出现时直接带上开关，省一次 400 重试。
 	mixedToolsMode := geminiMixedToolsModeFor(account)
@@ -271,7 +271,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 				}
 				if retryGeminiReq, txErr := src.toGemini(); txErr == nil {
 					logger.LegacyPrintf("service.gemini_chat_completions", "Gemini account %d: upstream could not fetch image url, retrying with inlined images", account.ID)
-					geminiReq = applyGeminiThinkingConfig(ensureGeminiFunctionCallThoughtSignatures(retryGeminiReq), thinkingConfig)
+					geminiReq = applyGeminiThinkingConfig(ensureGeminiFunctionCallThoughtSignatures(dropGeminiForcedToolChoiceFor(account, originalModel, retryGeminiReq)), thinkingConfig)
 					geminiReq = applyGeminiCompatResponseFormat(geminiReq, originalChatBody, client.responses, mappedModel)
 					buildReq, requestIDHeader = s.buildGeminiChatCompletionsUpstreamRequestFunc(
 						account,

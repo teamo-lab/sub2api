@@ -141,7 +141,9 @@ func ParseChatCompletionsRouteRequest(body []byte, stream bool) GeminiRouteReque
 			break
 		}
 	}
-	if openAIToolChoiceForcesCall(gjson.GetBytes(body, "tool_choice")) {
+	// 旧字段 function_call {"name":X} 等同指定函数（tool_choice 优先）。
+	if openAIToolChoiceForcesCall(gjson.GetBytes(body, "tool_choice")) ||
+		(!gjson.GetBytes(body, "tool_choice").Exists() && strings.TrimSpace(gjson.GetBytes(body, "function_call.name").String()) != "") {
 		req.Needs = append(req.Needs, RouteCapForcedToolCall)
 	}
 	return req

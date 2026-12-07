@@ -626,7 +626,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	if geminiThinkingPassthroughEnabled(account) {
 		thinkingConfig = geminiThinkingConfigFor(mappedModel, geminiThinkingIntentFromClaudeBody(clientBody))
 	}
-	withThinking := func(r []byte) []byte { return applyGeminiThinkingConfig(r, thinkingConfig) }
+	// 号声明不支持强制调工具时去掉转换出来的强制调用（见 gemini_tool_choice.go），再补思考配置。
+	withThinking := func(r []byte) []byte {
+		return applyGeminiThinkingConfig(dropGeminiForcedToolChoiceFor(account, originalModel, r), thinkingConfig)
+	}
 	geminiReq = withThinking(ensureGeminiFunctionCallThoughtSignatures(geminiReq))
 	originalClaudeBody := body
 	imageURLFallbackPending := claudeBodyHasImageURL(body)
@@ -3654,6 +3657,9 @@ func convertClaudeMessagesToGeminiGenerateContent(body []byte) ([]byte, error) {
 	if tools := convertClaudeToolsToGeminiTools(req["tools"]); tools != nil {
 		out["tools"] = tools
 	}
+	// tool_choice any / 指定工具 → functionCallingConfig ANY（见 gemini_tool_choice.go）。
+	forcedTool, forcedName := claudeToolChoiceForcedFunction(req["tool_choice"])
+	setGeminiForcedFunctionCalling(out, forcedTool, forcedName)
 
 	generationConfig := convertClaudeGenerationConfig(req)
 	if generationConfig != nil {
