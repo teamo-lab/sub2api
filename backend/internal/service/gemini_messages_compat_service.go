@@ -2295,6 +2295,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	var firstTokenMs *int
 	var usage ClaudeUsage
 	finishReason := ""
+	blockReason := ""
 	sawToolUse := false
 
 	nextBlockIndex := 0
@@ -2352,6 +2353,9 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 
 		if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 			finishReason = fr
+		}
+		if br := extractGeminiBlockReason(geminiResp); br != "" {
+			blockReason = br
 		}
 
 		parts := extractGeminiParts(geminiResp)
@@ -2571,7 +2575,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		})
 	}
 
-	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
+	stopReason := geminiClaudeStopReason(finishReason, blockReason)
 	if sawToolUse {
 		stopReason = "tool_use"
 	}
@@ -3206,7 +3210,7 @@ func convertGeminiToClaudeMessage(geminiResp map[string]any, originalModel strin
 		}
 	}
 
-	stopReason := mapGeminiFinishReasonToClaudeStopReason(extractGeminiFinishReason(geminiResp))
+	stopReason := geminiClaudeStopReason(extractGeminiFinishReason(geminiResp), extractGeminiBlockReason(geminiResp))
 	if sawToolUse {
 		stopReason = "tool_use"
 	}
@@ -3609,27 +3613,97 @@ func computeGeminiSnapshotDelta(seen, incoming string) (delta, newSeen string) {
 	return incoming, seen + incoming
 }
 
-// geminiRefusalFinishReasons 是内容被过滤的结束原因，对应 Claude 的 refusal（映射表取自上游 0f64666b6）。
-// 以前一律当 end_turn，OpenAI 兼容客户端看到的是 finish_reason=stop，常常还是空内容。
+// Gemini 官方结束原因分类（Gemini API Candidate.FinishReason 与 Vertex FinishReason 的并集，
+// 2026-12 对照 ai.google.dev / cloud.google.com 文档核对）。以前只认 MAX_TOKENS 和六个内容过滤，
+// 其余一律当 end_turn，Chat 客户端看到「finish_reason=stop + 空内容」，以为是正常回答。
+
+// geminiRefusalFinishReasons：内容被过滤，对应 Claude 的 refusal（Chat 客户端是 content_filter）。
+// 原样告诉客户端，不换号：换号通常也会被拦，且 SLA 口径把内容拦截当允许的失败。
 var geminiRefusalFinishReasons = map[string]bool{
-	"SAFETY":             true,
-	"PROHIBITED_CONTENT": true,
-	"SPII":               true,
-	"BLOCKLIST":          true,
-	"IMAGE_SAFETY":       true,
-	"RECITATION":         true,
+	"SAFETY":                   true,
+	"RECITATION":               true,
+	"LANGUAGE":                 true, // 不支持的语言（仅 Gemini API）
+	"BLOCKLIST":                true,
+	"PROHIBITED_CONTENT":       true,
+	"SPII":                     true,
+	"IMAGE_SAFETY":             true,
+	"IMAGE_PROHIBITED_CONTENT": true,
+	"IMAGE_RECITATION":         true,
+	"ESCALATION":               true, // 被升级规则过滤（仅 Gemini API）
+	"MODEL_ARMOR":              true, // 被 Model Armor 拦截（仅 Vertex）
+}
+
+// geminiLengthFinishReasons：到了输出上限，对应 Claude 的 max_tokens（Chat 客户端是 length）。
+// CONTINUATION 是单次请求的 token 上限到了、内容还没写完。
+var geminiLengthFinishReasons = map[string]bool{
+	"MAX_TOKENS":   true,
+	"CONTINUATION": true,
+}
+
+// geminiRetryableFinishReasons：上游没给出正常回答就结束、换一个号可能成功的原因。没有回答内容时
+// 按空回复换号（见 geminiEmptyResponseDetector）；已经有内容时照常转发，按 end_turn 结束。
+//   - OTHER / MALFORMED_RESPONSE：上游自己出错；
+//   - MALFORMED_FUNCTION_CALL / UNEXPECTED_TOOL_CALL / TOO_MANY_TOOL_CALLS：生成的工具调用不合法、
+//     没开工具却调了工具（反代塞工具的号常见）、工具调用连续太多；
+//   - MISSING_THOUGHT_SIGNATURE：请求里缺思考签名，各家号校验松紧不一；
+//   - NO_IMAGE / IMAGE_OTHER：生图模型没出图；
+//   - PUP_LIMITED_DISABLED：这个号因违反使用政策被限制或停用。
+var geminiRetryableFinishReasons = map[string]bool{
+	"OTHER":                     true,
+	"MALFORMED_RESPONSE":        true,
+	"MALFORMED_FUNCTION_CALL":   true,
+	"UNEXPECTED_TOOL_CALL":      true,
+	"TOO_MANY_TOOL_CALLS":       true,
+	"MISSING_THOUGHT_SIGNATURE": true,
+	"NO_IMAGE":                  true,
+	"IMAGE_OTHER":               true,
+	"PUP_LIMITED_DISABLED":      true,
+}
+
+func normalizeGeminiFinishReason(finishReason string) string {
+	return strings.ToUpper(strings.TrimSpace(finishReason))
 }
 
 func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {
-	reason := strings.ToUpper(strings.TrimSpace(finishReason))
+	reason := normalizeGeminiFinishReason(finishReason)
 	switch {
-	case reason == "MAX_TOKENS":
+	case geminiLengthFinishReasons[reason]:
 		return "max_tokens"
 	case geminiRefusalFinishReasons[reason]:
 		return "refusal"
 	default:
 		return "end_turn"
 	}
+}
+
+// extractGeminiBlockReason 读 promptFeedback.blockReason：提示词被拦时上游不给 candidates，
+// 只在这里说明原因。UNSPECIFIED 是枚举默认值，不算被拦。
+func extractGeminiBlockReason(geminiResp map[string]any) string {
+	feedback, ok := geminiResp["promptFeedback"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	reason, _ := feedback["blockReason"].(string)
+	return normalizeGeminiBlockReason(reason)
+}
+
+func normalizeGeminiBlockReason(reason string) string {
+	reason = strings.ToUpper(strings.TrimSpace(reason))
+	switch reason {
+	case "BLOCK_REASON_UNSPECIFIED", "BLOCKED_REASON_UNSPECIFIED":
+		return ""
+	}
+	return reason
+}
+
+// geminiClaudeStopReason 综合结束原因和提示词拦截原因给出 Claude stop_reason：
+// 提示词被拦（SAFETY / OTHER / BLOCKLIST / PROHIBITED_CONTENT / IMAGE_SAFETY，Vertex 另有
+// MODEL_ARMOR / JAILBREAK）时没有 finishReason，按 refusal 处理，而不是看起来正常结束的 end_turn。
+func geminiClaudeStopReason(finishReason, blockReason string) string {
+	if strings.TrimSpace(finishReason) == "" && blockReason != "" {
+		return "refusal"
+	}
+	return mapGeminiFinishReasonToClaudeStopReason(finishReason)
 }
 
 func convertClaudeMessagesToGeminiGenerateContent(body []byte) ([]byte, error) {

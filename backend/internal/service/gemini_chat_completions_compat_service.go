@@ -1014,6 +1014,7 @@ func (s *GeminiMessagesCompatService) streamGeminiAsAnthropicEvents(
 	}
 
 	finishReason := ""
+	blockReason := ""
 	sawToolUse := false
 	nextBlockIndex := 0
 	openBlockIndex := -1
@@ -1093,6 +1094,9 @@ func (s *GeminiMessagesCompatService) streamGeminiAsAnthropicEvents(
 						}
 						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 							finishReason = fr
+						}
+						if br := extractGeminiBlockReason(geminiResp); br != "" {
+							blockReason = br
 						}
 						if u := extractGeminiUsage(rawBytes); u != nil {
 							usage = *u
@@ -1326,7 +1330,7 @@ func (s *GeminiMessagesCompatService) streamGeminiAsAnthropicEvents(
 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs}, nil
 	}
 
-	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
+	stopReason := geminiClaudeStopReason(finishReason, blockReason)
 	if sawToolUse {
 		stopReason = "tool_use"
 	}
