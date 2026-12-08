@@ -41,15 +41,20 @@ var geminiEmptyResponseClientBody = []byte(`{"error":{"code":502,"message":"Upst
 // SSE data 帧），判断这次回复里有没有真正的回答。
 //
 // 空回复：没有任何非 thought 的 text（去掉首尾空白后非空）/ functionCall / inlineData
-// 等内容 part，candidatesTokenCount 为 0（或 text 字段存在但为空/纯空白），并且没有 MAX_TOKENS、SAFETY 等「有意义」的结束原因。
+// 等内容 part，并且满足其一：candidatesTokenCount 为 0（或 text 字段存在但为空/纯空白）且没有
+// MAX_TOKENS、SAFETY 等「有意义」的结束原因；或者结束原因是 MALFORMED_FUNCTION_CALL、OTHER 这类
+// 换号可能成功的原因（geminiRetryableFinishReasons，原生路径除外，见 emptyForPath）。
 type geminiEmptyResponseDetector struct {
 	sawEvent       bool   // 至少解析到一个 Gemini 响应对象
 	sawUnknownData bool   // 有非空但无法识别为 Gemini 响应的数据（格式未知，不拦）
 	hasContent     bool   // 出现了真正的回答 part
 	passthrough    bool   // 出现了必须原样转发的结束原因 / 拦截 / 错误
 	finishReason   string // 最近看到的 finishReason
-	outputTokens   int64  // 观察到的最大 candidatesTokenCount
-	sawBlankText   bool   // 出现过没有可见内容的非 thought text（"" 或只有空格/换行/制表符）
+	blockReason    string // promptFeedback.blockReason（提示词被拦）
+	// retryableFinish：出现了换号可能成功的结束原因（geminiRetryableFinishReasons）。
+	retryableFinish bool
+	outputTokens    int64 // 观察到的最大 candidatesTokenCount
+	sawBlankText    bool  // 出现过没有可见内容的非 thought text（"" 或只有空格/换行/制表符）
 
 	upstreamError     bool   // 回答内容出现之前就收到了上游 error 对象
 	upstreamErrorCode int    // error.code（没有时为 0）
@@ -71,9 +76,22 @@ func (d *geminiEmptyResponseDetector) empty() bool {
 	if d.decided() {
 		return false
 	}
+	if d.retryableFinish {
+		// MALFORMED_FUNCTION_CALL 等即使计了 candidatesTokenCount，客户端也拿不到任何回答。
+		return true
+	}
 	// 只出现空文本（"" 或纯空白）时，上游可能仍计了 candidatesTokenCount，
 	// 但客户端看到的是空白回复，同样按空回复处理。
 	return d.outputTokens == 0 || d.sawBlankText
+}
+
+// emptyForPath 是 guard 用的判定：原生 /v1beta 路径（path 以 native_ 开头）把上游回包原样交给
+// 客户端，客户端能看到真实的 finishReason 自己处理，所以换号类结束原因在原生路径不拦，保持原行为。
+func (d *geminiEmptyResponseDetector) emptyForPath(path string) bool {
+	if d.retryableFinish && strings.HasPrefix(path, "native_") {
+		return false
+	}
+	return d.empty()
 }
 
 // observeJSON 观察一个 Gemini 响应 JSON（自动解开 Code Assist 的 response 包装）。
@@ -113,8 +131,9 @@ func (d *geminiEmptyResponseDetector) observeJSON(raw []byte) {
 		}
 	}()
 
-	if strings.TrimSpace(root.Get("promptFeedback.blockReason").String()) != "" {
-		// 提示词被拦截是真实的回答（candidates 为空也要原样返回）。
+	if br := normalizeGeminiBlockReason(root.Get("promptFeedback.blockReason").String()); br != "" {
+		// 提示词被拦截是真实的回答（candidates 为空也要原样返回），转换层按 refusal 结束。
+		d.blockReason = br
 		d.passthrough = true
 		return
 	}
@@ -126,7 +145,10 @@ func (d *geminiEmptyResponseDetector) observeJSON(raw []byte) {
 	root.Get("candidates").ForEach(func(_, cand gjson.Result) bool {
 		if fr := strings.TrimSpace(cand.Get("finishReason").String()); fr != "" {
 			d.finishReason = fr
-			if !geminiFinishReasonAllowsEmpty(fr) {
+			switch {
+			case geminiRetryableFinishReasons[normalizeGeminiFinishReason(fr)]:
+				d.retryableFinish = true
+			case !geminiFinishReasonAllowsEmpty(fr):
 				d.passthrough = true
 			}
 		}
@@ -145,8 +167,9 @@ func (d *geminiEmptyResponseDetector) observeJSON(raw []byte) {
 }
 
 // geminiFinishReasonAllowsEmpty 返回 true 表示这个结束原因不能解释「没有内容」：
-// 正常结束（STOP）或缺省。其它原因（MAX_TOKENS、SAFETY、RECITATION、
-// PROHIBITED_CONTENT、MALFORMED_FUNCTION_CALL 等）都是需要原样转发的真实结果。
+// 正常结束（STOP）或缺省。长度、内容过滤类原因（MAX_TOKENS、SAFETY、RECITATION、
+// PROHIBITED_CONTENT 等）是需要原样转发的真实结果；换号类原因（MALFORMED_FUNCTION_CALL 等）
+// 在调用方先由 geminiRetryableFinishReasons 分走。
 func geminiFinishReasonAllowsEmpty(fr string) bool {
 	switch strings.ToUpper(strings.TrimSpace(fr)) {
 	case "", "STOP", "FINISH_REASON_UNSPECIFIED":
@@ -335,7 +358,7 @@ func (s *GeminiMessagesCompatService) guardGeminiEmptyResponse(
 		return geminiTransportFailover(c, account, reason, err.Error())
 	}
 	errorInOK := det.errorInOK()
-	if !errorInOK && !det.empty() {
+	if !errorInOK && !det.emptyForPath(path) {
 		return nil
 	}
 	_ = resp.Body.Close()
@@ -359,6 +382,7 @@ func (s *GeminiMessagesCompatService) guardGeminiEmptyResponse(
 		zap.Bool("upstream_stream", upstreamStream),
 		zap.Bool("saw_event", det.sawEvent),
 		zap.String("finish_reason", det.finishReason),
+		zap.Bool("retryable_finish", det.retryableFinish),
 		zap.String("upstream_request_id", upstreamRequestID),
 	)
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -373,7 +397,7 @@ func (s *GeminiMessagesCompatService) guardGeminiEmptyResponse(
 		Stage:              string(GatewayFailureStageInference),
 		Scope:              string(GatewayFailureScopeAccount),
 		Reason:             string(GeminiEmptyResponseReason),
-		Message:            "upstream returned HTTP 200 with an empty response",
+		Message:            geminiEmptyResponseMessage(det),
 		Detail:             "path=" + path + " model=" + model + " finish_reason=" + det.finishReason,
 	})
 	return &UpstreamFailoverError{
@@ -442,4 +466,13 @@ func (s *GeminiMessagesCompatService) geminiErrorIn200Failover(
 		Scope:        GatewayFailureScopeAccount,
 		Reason:       GeminiErrorIn200Reason,
 	}
+}
+
+// geminiEmptyResponseMessage 区分「什么都没回」和「以换号类结束原因结束、没有回答」，
+// 后者在 ops 里能直接看到是哪个结束原因。
+func geminiEmptyResponseMessage(det *geminiEmptyResponseDetector) string {
+	if det != nil && det.retryableFinish {
+		return "upstream returned HTTP 200 with no answer, finish_reason=" + normalizeGeminiFinishReason(det.finishReason)
+	}
+	return "upstream returned HTTP 200 with an empty response"
 }
