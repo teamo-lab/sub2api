@@ -304,7 +304,38 @@ func TestGeminiForwardAsChatCompletions_DirectConversionGate(t *testing.T) {
 
 	off := run(false)
 	require.Len(t, off.Get("contents").Array(), 1, "没开开关的号仍走旧链路")
-	require.Equal(t, int64(8192), off.Get("generationConfig.maxOutputTokens").Int())
+	require.False(t, off.Get("generationConfig.maxOutputTokens").Exists(), "旧链路客户端没给 max_tokens 也不再补 8192")
+}
+
+// 旧链路（没开直转的号）：客户端写了 max_tokens / max_completion_tokens 照传，没写就不设 maxOutputTokens。
+// 以前没写时被补成 8192，思考加大工具调用超过 8192 就回空正文 + finish_reason=length。
+func TestGeminiForwardAsChatCompletions_PivotMaxOutputTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	run := func(limit string) gjson.Result {
+		body := `{"model":"gemini-4-neon",` + limit + `"messages":[{"role":"user","content":"hi"}]}`
+		stub := &geminiCompatHTTPUpstreamStub{response: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}`)),
+		}}
+		svc := &GeminiMessagesCompatService{httpUpstream: stub, cfg: &config.Config{}}
+		account := &Account{ID: 402, Platform: PlatformGemini, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "k"}, Concurrency: 1}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(body)))
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, []byte(body))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		sent, err := io.ReadAll(stub.lastReq.Body)
+		require.NoError(t, err)
+		return gjson.ParseBytes(sent)
+	}
+
+	require.False(t, run(``).Get("generationConfig.maxOutputTokens").Exists())
+	require.False(t, run(`"max_tokens":0,`).Get("generationConfig.maxOutputTokens").Exists())
+	require.Equal(t, int64(4096), run(`"max_tokens":4096,`).Get("generationConfig.maxOutputTokens").Int())
+	require.Equal(t, int64(65536), run(`"max_completion_tokens":65536,`).Get("generationConfig.maxOutputTokens").Int())
+	require.Equal(t, int64(8192), run(`"max_tokens":8192,`).Get("generationConfig.maxOutputTokens").Int(), "客户端自己写 8192 照传")
 }
 
 // 旧链路读出图尺寸的来源（Claude 请求体里的 generationConfig.imageConfig）根本不存在，chat 入口一直是空；

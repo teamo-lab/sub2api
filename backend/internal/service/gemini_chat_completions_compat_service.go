@@ -63,6 +63,13 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 	anthropicReq.Stream = clientStream
+	// 转 Claude 时客户端没给 max_tokens / max_completion_tokens 会补默认 8192，到 Gemini 就成了
+	// maxOutputTokens=8192（含思考 token）。思考加一个大的工具调用（写文件）超过 8192 时上游回 MAX_TOKENS，
+	// 没发完的 functionCall 整段丢掉，客户端拿到空正文 + finish_reason=length，8192 照样计费。
+	// 和直转、Responses 入口一致：客户端没限制就不给上游加限制。
+	if responsesReq.MaxOutputTokens == nil || *responsesReq.MaxOutputTokens <= 0 {
+		anthropicReq.MaxTokens = 0
+	}
 
 	claudeBody, err := json.Marshal(anthropicReq)
 	if err != nil {
