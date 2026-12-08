@@ -20,7 +20,8 @@ import (
 // assistant 合成一个 model turn，否则带 functionCall 的 turn 跟在 model turn 后面会被 400）；只有开头连续的 system/developer 放进
 // systemInstruction，中途的留在原位当 user 文本；stop、max_tokens 只照客户端写的传。
 // 行为上刻意和旧链路保持一致的地方（避免灰度时出现别的差异）：工具 schema 清理和 web_search→googleSearch
-// 复用 convertClaudeToolsToGeminiTools；tool_choice 不映射（hoyo 等上游拒收强制调用）；functionCall
+// 复用 convertClaudeToolsToGeminiTools；tool_choice 和旧链路一样只转强制调用（required / 指定函数 → ANY，
+// 见 gemini_tool_choice.go；声明缺 forced_tool_call 的号由调用方去掉）；functionCall
 // 带占位 thoughtSignature（chat 客户端带不回签名）；工具调用只保留有结果的、结果紧跟在调用后面；
 // max_tokens 低于 128 抬到 128。
 //
@@ -78,6 +79,8 @@ func convertChatCompletionsToGeminiGenerateContent(req *apicompat.ChatCompletion
 	if tools := convertClaudeToolsToGeminiTools(chatToolsAsClaudeTools(req.Tools, req.Functions)); tools != nil {
 		out["tools"] = tools
 	}
+	forcedTool, forcedName := chatToolChoiceForcedFunction(req.ToolChoice, req.FunctionCall)
+	setGeminiForcedFunctionCalling(out, forcedTool, forcedName)
 	if gc := chatGenerationConfigForGemini(req); gc != nil {
 		out["generationConfig"] = gc
 	}
