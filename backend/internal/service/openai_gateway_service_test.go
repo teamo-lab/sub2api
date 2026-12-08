@@ -716,6 +716,9 @@ type stubGatewayCache struct {
 	deletedSessions map[string]int
 	burstRecent     map[string]int64
 	burstMetrics    map[string]int64
+	// setTTLs / refreshTTLs record the last TTL passed for each session key.
+	setTTLs     map[string]time.Duration
+	refreshTTLs map[string]time.Duration
 }
 
 func (c *stubGatewayCache) GetSessionAccountID(ctx context.Context, groupID int64, sessionHash string) (int64, error) {
@@ -730,10 +733,18 @@ func (c *stubGatewayCache) SetSessionAccountID(ctx context.Context, groupID int6
 		c.sessionBindings = make(map[string]int64)
 	}
 	c.sessionBindings[sessionHash] = accountID
+	if c.setTTLs == nil {
+		c.setTTLs = make(map[string]time.Duration)
+	}
+	c.setTTLs[sessionHash] = ttl
 	return nil
 }
 
 func (c *stubGatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error {
+	if c.refreshTTLs == nil {
+		c.refreshTTLs = make(map[string]time.Duration)
+	}
+	c.refreshTTLs[sessionHash] = ttl
 	return nil
 }
 
