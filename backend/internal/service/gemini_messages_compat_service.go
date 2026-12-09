@@ -1185,7 +1185,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	}
 
 	// 上游 200 但没有任何回答：按上游故障换号，不把空回复交给客户端计费。
-	if err := s.guardGeminiEmptyResponse(ctx, c, account, resp, watchdog, req.Stream || useUpstreamStream, opsRequestID, mappedModel, "messages"); err != nil {
+	if err := s.guardGeminiEmptyResponse(ctx, c, account, resp, watchdog, req.Stream || useUpstreamStream, req.Stream, opsRequestID, mappedModel, "messages"); err != nil {
 		return nil, err
 	}
 
@@ -1751,7 +1751,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 
 	// 上游 200 但没有任何回答：按上游故障换号，不把空回复交给客户端计费。
 	if action != "countTokens" {
-		if err := s.guardGeminiEmptyResponse(ctx, c, account, resp, watchdog, useUpstreamStream, opsRequestID, mappedModel, "native_"+action); err != nil {
+		if err := s.guardGeminiEmptyResponse(ctx, c, account, resp, watchdog, useUpstreamStream, stream, opsRequestID, mappedModel, "native_"+action); err != nil {
 			return nil, err
 		}
 	}

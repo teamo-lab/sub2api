@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -338,6 +340,7 @@ func (s *GeminiMessagesCompatService) guardGeminiEmptyResponse(
 	resp *http.Response,
 	watchdog *geminiUpstreamWatchdog,
 	upstreamStream bool,
+	clientStream bool,
 	upstreamRequestID string,
 	model string,
 	path string,
@@ -345,8 +348,39 @@ func (s *GeminiMessagesCompatService) guardGeminiEmptyResponse(
 	if resp == nil || resp.StatusCode != http.StatusOK {
 		return nil
 	}
+	// 预读期间给流式客户端发 SSE 注释保活（见 geminiPeekWriter），并给「等第一段回答」设上限。
+	keepalive := s.geminiPeekKeepaliveInterval(clientStream, upstreamStream)
+	var peekWriter *geminiPeekWriter
+	if keepalive > 0 {
+		peekWriter = geminiPeekWriterFor(c)
+		peekWriter.startBeats(keepalive)
+	}
+	var (
+		maxWaitTimer    *time.Timer
+		maxWaitExceeded atomic.Bool
+	)
+	if maxWait := s.geminiPeekMaxWait(keepalive); maxWait > 0 {
+		upstreamBody := resp.Body
+		maxWaitTimer = time.AfterFunc(maxWait, func() {
+			maxWaitExceeded.Store(true)
+			// 关掉上游响应体让预读的 Read 立即返回。
+			_ = upstreamBody.Close()
+		})
+	}
 	body, det, err := peekGeminiResponseForEmpty(resp.Body, upstreamStream, geminiEmptyResponsePeekLimit)
 	resp.Body = body
+	peekWriter.stopBeats()
+	if (maxWaitTimer != nil && !maxWaitTimer.Stop()) || maxWaitExceeded.Load() {
+		// 上限到了（包括刚好在预读结束时触发、上游响应体已被关掉的情况）：还没有任何回答交给客户端，换号。
+		_ = resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(nil))
+		if ctx != nil && ctx.Err() != nil {
+			// 客户端已断开：按原样交给下游处理。
+			return nil
+		}
+		return geminiTransportFailover(c, account, GeminiFirstAnswerTimeoutReason,
+			"no answer part within gateway.gemini_peek_max_wait")
+	}
 	if err != nil {
 		reason, ok := geminiTransportFailureReason(ctx, watchdog, GeminiStreamReadErrorReason)
 		if !ok {

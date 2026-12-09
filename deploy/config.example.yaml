@@ -247,6 +247,17 @@ gateway:
   # switch to the next account. 0 disables it (default). Non-streaming requests are not affected.
   # Gemini 流式首字超时（秒）：超时换下一个账号；0 表示不限（默认）；非流式不受影响。
   gemini_stream_first_byte_timeout: 0
+  # Gemini streaming: SSE comment keepalive interval (seconds) while the empty-response guard is still
+  # waiting for the first answer part (long thinking). The first beat is delayed one interval; after it the
+  # status is fixed at 200 and later errors become in-stream SSE error frames. Account failover during the
+  # wait is unchanged. 0 disables it.
+  # Gemini 流式「空回复预读」期间发 SSE 注释保活的间隔（秒）；首拍延后一个间隔，之后错误改为流内错误帧；
+  # 预读期间判空照样换号；0 关闭。
+  gemini_peek_keepalive_interval: 10
+  # With keepalive on: longest wait (seconds) from upstream headers to the first answer part, then fail over
+  # as a first-answer timeout. 0 = no limit.
+  # 开了保活时等第一段回答的最长时间（秒），超时换号；0 不限。
+  gemini_peek_max_wait: 600
   # Native OpenAI HTTP Responses first semantic output timeout (seconds, 0=disabled)
   # Includes response-header wait; does not apply to passthrough or WebSocket transports.
   # A timed-out request may already have incurred upstream usage; account failover can therefore duplicate upstream billing.
