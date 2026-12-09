@@ -146,6 +146,25 @@ func AnthropicToResponsesResponseWithOptions(resp *AnthropicResponse, opts Anthr
 	return out
 }
 
+// SetResponsesReasoningTokens records how many of usage.OutputTokens were
+// reasoning (thinking) tokens, as output_tokens_details.reasoning_tokens.
+// Anthropic usage has no such split, so callers that know it from the upstream
+// (Gemini thoughtsTokenCount) set it after converting. The value is capped at
+// OutputTokens; when that leaves nothing, usage is left untouched.
+func SetResponsesReasoningTokens(usage *ResponsesUsage, reasoningTokens int) {
+	if usage == nil {
+		return
+	}
+	reasoningTokens = min(reasoningTokens, usage.OutputTokens)
+	if reasoningTokens <= 0 {
+		return
+	}
+	if usage.OutputTokensDetails == nil {
+		usage.OutputTokensDetails = &ResponsesOutputTokensDetails{}
+	}
+	usage.OutputTokensDetails.ReasoningTokens = reasoningTokens
+}
+
 // anthropicStopReasonToResponsesStatus maps Anthropic stop_reason to Responses status.
 func anthropicStopReasonToResponsesStatus(stopReason string, blocks []AnthropicContentBlock) string {
 	switch stopReason {
@@ -223,6 +242,9 @@ type AnthropicEventToResponsesState struct {
 	OutputTokens             int
 	CacheReadInputTokens     int
 	CacheCreationInputTokens int
+	// ReasoningOutputTokens 不来自 Anthropic 事件：上游另有思考 token 数时（例如 Gemini
+	// thoughtsTokenCount）由调用方填，终止事件里报成 output_tokens_details.reasoning_tokens。
+	ReasoningOutputTokens int
 
 	StopReason string
 }
@@ -662,6 +684,7 @@ func makeResponsesCompletedEvent(
 			CachedTokens: state.CacheReadInputTokens,
 		}
 	}
+	SetResponsesReasoningTokens(usage, state.ReasoningOutputTokens)
 
 	eventType := "response.completed"
 	if status == "incomplete" {

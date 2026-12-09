@@ -174,6 +174,45 @@ func ParseResponsesRouteRequest(body []byte, stream bool) GeminiRouteRequest {
 	return req
 }
 
+// ParseClaudeMessagesRouteRequest 解析 Anthropic /v1/messages 请求体（转发给 Gemini 号时用），
+// 口径和 convertClaudeMessagesToGeminiGenerateContent 一致：
+//   - 思考档位：output_config.effort 优先，其次 thinking（disabled → minimal，budget_tokens 按预算分档）；
+//   - type 为 web_search* / google_search 的工具会变成 googleSearch（名叫 web_search 的函数不算）；
+//   - tool_choice any / 指定工具会变成 functionCallingConfig ANY；
+//   - max_tokens / stop_sequences 会变成 maxOutputTokens / stopSequences。
+//
+// Claude 的结构化输出没有转成 responseSchema，所以不声明 response_schema。
+func ParseClaudeMessagesRouteRequest(body []byte, stream bool) GeminiRouteRequest {
+	req := GeminiRouteRequest{Stream: stream, BodyBytes: len(body)}
+	if intent := geminiThinkingIntentFromClaudeBody(body); intent.Level != "" {
+		req.Thinking = intent.Level
+	} else if intent.Budget != nil {
+		req.Thinking = geminiThinkingBudgetBand(int64(*intent.Budget))
+	}
+	for _, tool := range gjson.GetBytes(body, "tools").Array() {
+		typ := strings.TrimSpace(tool.Get("type").String())
+		if strings.HasPrefix(typ, "web_search") || typ == "google_search" {
+			req.Needs = append(req.Needs, RouteCapGoogleSearch)
+			break
+		}
+	}
+	if forced, _ := claudeToolChoiceForcedFunction(gjsonValue(gjson.GetBytes(body, "tool_choice"))); forced {
+		req.Needs = append(req.Needs, RouteCapForcedToolCall)
+	}
+	if gjson.GetBytes(body, "max_tokens").Int() > 0 || len(gjson.GetBytes(body, "stop_sequences").Array()) > 0 {
+		req.Needs = append(req.Needs, RouteCapOutputLimits)
+	}
+	return req
+}
+
+// gjsonValue 把 gjson 结果转成 encoding/json 风格的 any（对象是 map[string]any），不存在时为 nil。
+func gjsonValue(r gjson.Result) any {
+	if !r.Exists() {
+		return nil
+	}
+	return r.Value()
+}
+
 // geminiNativeForcesToolCall 判断原生请求是不是强制调工具：functionCallingConfig.mode 为 ANY /
 // VALIDATED，或者给了 allowedFunctionNames（只有 ANY / VALIDATED 下才有意义）。AUTO / NONE 不算。
 func geminiNativeForcesToolCall(body []byte) bool {

@@ -323,6 +323,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			return h.gatewayService.GeminiCapabilityMissCoversPool(ctx, apiKey.GroupID, reqModel, tried)
 		})
 		fs.RequestedModel = reqModel
+		// 选路实验 / 能力过滤用的请求特征（和 chat / responses / 原生入口一样）：带 web_search、
+		// 强制调工具、限长的请求优先给声明具备这些能力的号。
+		routeReq := service.ParseClaudeMessagesRouteRequest(body, reqStream)
+		routeReq.Model = reqModel
+		c.Request = c.Request.WithContext(service.WithGeminiRouteRequest(c.Request.Context(), routeReq))
 
 		// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
 		// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
@@ -476,6 +481,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
+			h.gatewayService.StartRouteAttempt(c, selection, reqStream)
 			if account.Platform == service.PlatformAntigravity {
 				result, err = h.antigravityGatewayService.ForwardGemini(
 					requestCtx,
@@ -494,6 +500,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
+			h.gatewayService.FinishRouteAttemptWithError(c, reqStream, err)
 			if err != nil {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {

@@ -605,6 +605,9 @@ type ClaudeUsage struct {
 	CacheCreation5mTokens    int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
 	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+	// ReasoningOutputTokens 是 OutputTokens 里思考的部分（Gemini thoughtsTokenCount），只用来给
+	// Chat / Responses 客户端报 reasoning_tokens，不参与计费、不序列化。
+	ReasoningOutputTokens int `json:"-"`
 }
 
 // ForwardResult 转发结果

@@ -239,6 +239,7 @@ func geminiResponseToResponses(
 		ThinkingSignatureAsEncryptedContent: client.signToolCall != nil,
 	})
 	resp.Model = originalModel
+	apicompat.SetResponsesReasoningTokens(resp.Usage, usage.ReasoningOutputTokens)
 	return resp, usage, nil
 }
 
