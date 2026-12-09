@@ -765,6 +765,7 @@ func geminiResponseToChatCompletions(
 		return nil, nil, err
 	}
 	responsesResp := apicompat.AnthropicToResponsesResponse(anthropicResp)
+	apicompat.SetResponsesReasoningTokens(responsesResp.Usage, usage.ReasoningOutputTokens)
 	return apicompat.ResponsesToChatCompletions(responsesResp, originalModel), usage, nil
 }
 
@@ -1100,6 +1101,10 @@ func (s *GeminiMessagesCompatService) streamGeminiAsAnthropicEvents(
 						}
 						if u := extractGeminiUsage(rawBytes); u != nil {
 							usage = *u
+							// Claude 流事件里没有思考 token 的拆分，直接交给 Responses 终止事件报 reasoning_tokens。
+							if anthState != nil {
+								anthState.ReasoningOutputTokens = usage.ReasoningOutputTokens
+							}
 						}
 
 						for _, part := range extractGeminiParts(geminiResp) {

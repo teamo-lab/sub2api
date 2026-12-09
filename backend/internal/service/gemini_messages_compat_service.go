@@ -627,8 +627,15 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		thinkingConfig = geminiThinkingConfigFor(mappedModel, geminiThinkingIntentFromClaudeBody(clientBody))
 	}
 	// 号声明不支持强制调工具时去掉转换出来的强制调用（见 gemini_tool_choice.go），再补思考配置。
+	// 已知要求显式开启「内置工具 + 函数调用」的号（见 gemini_mixed_tool_invocations.go），web_search 和函数
+	// 同时出现时直接按记住的那一步发；下面重新转换请求体的重试也都经过这里，不会丢掉这一步。
+	mixedToolsMode := geminiMixedToolsModeFor(account)
 	withThinking := func(r []byte) []byte {
-		return applyGeminiThinkingConfig(dropGeminiForcedToolChoiceFor(account, originalModel, r), thinkingConfig)
+		r = applyGeminiThinkingConfig(dropGeminiForcedToolChoiceFor(account, originalModel, r), thinkingConfig)
+		if adjusted, changed := applyGeminiMixedToolsMode(r, mixedToolsMode); changed {
+			r = adjusted
+		}
+		return r
 	}
 	geminiReq = withThinking(ensureGeminiFunctionCallThoughtSignatures(geminiReq))
 	originalClaudeBody := body
@@ -889,6 +896,24 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 				thinkingConfig = next
 				geminiReq = geminiRequestAfterThinkingFallback(geminiReq, next)
 				continue
+			}
+		}
+
+		// 上游要求显式开启「内置工具（googleSearch）+ 函数调用」：和 chat / responses 一样同号两步重试
+		// （先带 includeServerSideToolInvocations，再不认就去掉搜索），并记住这个号。Claude Code 带
+		// web_search 又带自己的函数时，不处理就是 400。
+		if resp.StatusCode == http.StatusBadRequest && mixedToolsMode < geminiMixedToolsModeDropSearch {
+			respBody := s.readUpstreamErrorBody(resp)
+			_ = resp.Body.Close()
+			resp = &http.Response{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: io.NopCloser(bytes.NewReader(respBody))}
+			if isGeminiMixedToolInvocationsRequiredError(respBody) {
+				if adjusted, changed := applyGeminiMixedToolsMode(geminiReq, mixedToolsMode+1); changed {
+					mixedToolsMode++
+					logger.LegacyPrintf("service.gemini_messages_compat", "Gemini account %d: upstream rejects built-in tools with function calling, retrying with mixed-tools mode %d", account.ID, mixedToolsMode)
+					markGeminiMixedToolsMode(account, mixedToolsMode)
+					geminiReq = adjusted
+					continue
+				}
 			}
 		}
 
@@ -3290,10 +3315,11 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
 	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
 	return &ClaudeUsage{
-		InputTokens:          max(prompt-cached, 0),
-		OutputTokens:         cand + thoughts,
-		CacheReadInputTokens: cached,
-		ImageOutputTokens:    imageTokens,
+		InputTokens:           max(prompt-cached, 0),
+		OutputTokens:          cand + thoughts,
+		CacheReadInputTokens:  cached,
+		ImageOutputTokens:     imageTokens,
+		ReasoningOutputTokens: thoughts,
 	}
 }
 
