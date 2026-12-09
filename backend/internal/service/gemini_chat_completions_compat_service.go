@@ -465,7 +465,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 	}
 
 	// 上游 200 但没有任何回答：按上游故障换号，不把空回复交给客户端计费。
-	if err := s.guardGeminiEmptyResponse(ctx, c, account, resp, watchdog, useUpstreamStream, opsRequestID, mappedModel, client.label()); err != nil {
+	if err := s.guardGeminiEmptyResponse(ctx, c, account, resp, watchdog, useUpstreamStream, clientStream, opsRequestID, mappedModel, client.label()); err != nil {
 		return nil, err
 	}
 

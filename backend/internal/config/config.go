@@ -1111,6 +1111,14 @@ type GatewayConfig struct {
 	// 默认 0（关闭）：按 11-20 的 72 小时数据，120 秒会切掉 carbon 15%、neon 18% 本来能成功的流式请求，
 	// 这两个模型在所有号上都慢，换号救不回来；要按模型分别设置后再打开。
 	GeminiStreamFirstByteTimeout int `mapstructure:"gemini_stream_first_byte_timeout"`
+	// GeminiPeekKeepaliveInterval: Gemini 流式请求在「空回复预读」期间（上游还没给出第一段回答，思考可能长达数分钟）
+	// 向下游发 SSE 注释保活的间隔（秒）。首拍延后一个间隔：很快就判空/出错的请求仍按原来的 HTTP 状态码返回；
+	// 首拍之后响应头固化为 200，之后的错误改成流内 SSE 错误帧。保活不算回答，预读期间判空照样换号。
+	// 0 表示关闭（恢复「预读结束前不发任何字节」的旧行为）。
+	GeminiPeekKeepaliveInterval int `mapstructure:"gemini_peek_keepalive_interval"`
+	// GeminiPeekMaxWait: 开了保活时，从上游回响应头起等第一段回答的最长时间（秒），超过就按首字超时换号。
+	// 保活让 router 不再在 240 秒首字超时把长思考请求掐掉，这里给出新的上限。0 表示不限。
+	GeminiPeekMaxWait int `mapstructure:"gemini_peek_max_wait"`
 	// TeamoRelayEnabled enables the in-process commit gate for authenticated groups.
 	// Disabled by default; it changes neither account policy nor protocol mode.
 	TeamoRelayEnabled bool `mapstructure:"teamo_relay_enabled"`
@@ -2655,6 +2663,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_response_header_timeout", 0)
 	viper.SetDefault("gateway.grok_response_header_timeout", 120)
 	viper.SetDefault("gateway.gemini_stream_first_byte_timeout", 0)
+	viper.SetDefault("gateway.gemini_peek_keepalive_interval", 10)
+	viper.SetDefault("gateway.gemini_peek_max_wait", 600)
 	viper.SetDefault("gateway.teamo_relay_enabled", false)
 	viper.SetDefault("gateway.teamo_relay_group_ids", []int64{})
 	viper.SetDefault("gateway.openai_strip_schema_ref_siblings_group_ids", []int64{})
@@ -3653,6 +3663,14 @@ func (c *Config) Validate() error {
 	if c.Gateway.GeminiStreamFirstByteTimeout != 0 &&
 		(c.Gateway.GeminiStreamFirstByteTimeout < 10 || c.Gateway.GeminiStreamFirstByteTimeout > 1800) {
 		return fmt.Errorf("gateway.gemini_stream_first_byte_timeout must be 0 or between 10-1800 seconds")
+	}
+	if c.Gateway.GeminiPeekKeepaliveInterval != 0 &&
+		(c.Gateway.GeminiPeekKeepaliveInterval < 5 || c.Gateway.GeminiPeekKeepaliveInterval > 120) {
+		return fmt.Errorf("gateway.gemini_peek_keepalive_interval must be 0 or between 5-120 seconds")
+	}
+	if c.Gateway.GeminiPeekMaxWait != 0 &&
+		(c.Gateway.GeminiPeekMaxWait < 60 || c.Gateway.GeminiPeekMaxWait > 1800) {
+		return fmt.Errorf("gateway.gemini_peek_max_wait must be 0 or between 60-1800 seconds")
 	}
 	for _, groupID := range c.Gateway.TeamoRelayGroupIDs {
 		if groupID <= 0 {
