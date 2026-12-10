@@ -21,8 +21,9 @@ import (
 //   - google.image_config / google.generation_config.image_config：OpenAI SDK 把 extra_body 合并到顶层后的样子；
 //   - image_config：直接写在顶层。
 //
-// image_size 只收 Gemini 认的档位（512 / 1K / 2K / 4K / 8K）：有的客户端把 OpenAI 的 size（auto、1024x1024）
-// 照搬过来，原样转给上游会被 400（以前这个字段被忽略、请求照常出 1K），所以别的值丢掉。
+// 每个字段只收 Gemini 认的取值（image_size 512 / 1K / 2K / 4K / 8K，aspect_ratio 14 种比例和 auto，
+// background、task 的枚举）：有的客户端把 OpenAI 的写法（size=auto / 1024x1024、比例 16x9）照搬过来，
+// 原样转给上游会整条 400（以前这个字段被忽略、请求照常出 1K），所以认不出的值丢掉。
 
 var geminiChatImageConfigPaths = []string{
 	"extra_body.google.image_config",
@@ -32,8 +33,16 @@ var geminiChatImageConfigPaths = []string{
 	"image_config",
 }
 
-// geminiChatImageSizes 是 Gemini imageConfig.imageSize 接受的值。
-var geminiChatImageSizes = map[string]bool{"512": true, "1K": true, "2K": true, "4K": true, ImageBillingSize8K: true}
+// geminiChatImageConfigValues 是各字段 Gemini 接受的值（imageSize / background / task 不区分大小写，统一转大写）。
+var geminiChatImageConfigValues = map[string]map[string]bool{
+	"imageSize": {"512": true, "1K": true, "2K": true, "4K": true, ImageBillingSize8K: true},
+	"aspectRatio": {
+		"1:1": true, "1:4": true, "1:8": true, "2:3": true, "3:2": true, "3:4": true, "4:1": true,
+		"4:3": true, "4:5": true, "5:4": true, "8:1": true, "9:16": true, "16:9": true, "21:9": true, "auto": true,
+	},
+	"background": {"AUTO": true, "TRANSPARENT": true, "OPAQUE": true},
+	"task":       {"UPSCALE": true, "SVG_LAYERING": true},
+}
 
 // geminiChatImageConfigFields 是 Gemini imageConfig 里能从 chat 请求透传的字段：客户端字段名（snake / camel）→ Gemini 字段名。
 var geminiChatImageConfigFields = []struct{ snake, camel string }{
@@ -66,11 +75,13 @@ func geminiChatImageConfigFromBody(body []byte) map[string]any {
 			if s == "" {
 				continue
 			}
-			if f.camel == "imageSize" {
+			if f.camel == "aspectRatio" {
+				s = strings.ToLower(s)
+			} else {
 				s = strings.ToUpper(s)
-				if !geminiChatImageSizes[s] {
-					continue
-				}
+			}
+			if !geminiChatImageConfigValues[f.camel][s] {
+				continue
 			}
 			cfg[f.camel] = s
 		}

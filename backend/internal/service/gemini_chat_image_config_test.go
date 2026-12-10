@@ -53,6 +53,16 @@ func TestGeminiChatImageConfigFromBody(t *testing.T) {
 			want: nil,
 		},
 		{
+			name: "unknown aspect_ratio / background / task values are dropped",
+			body: `{"extra_body":{"google":{"image_config":{"image_size":"2K","aspect_ratio":"16x9","background":"white","task":"enhance"}}}}`,
+			want: map[string]any{"imageSize": "2K"},
+		},
+		{
+			name: "background and task are normalized to upper case",
+			body: `{"extra_body":{"google":{"image_config":{"background":"transparent","task":"svg_layering"}}}}`,
+			want: map[string]any{"background": "TRANSPARENT", "task": "SVG_LAYERING"},
+		},
+		{
 			name: "512 is a Gemini size",
 			body: `{"image_config":{"image_size":"512"}}`,
 			want: map[string]any{"imageSize": "512"},
