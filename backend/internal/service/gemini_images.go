@@ -162,12 +162,12 @@ func geminiImagesChatRequest(req *OpenAIImagesRequest, model string) *apicompat.
 	}
 }
 
-// geminiImagesImageConfig 把请求里的尺寸换成 Gemini imageConfig，并返回计费档位（1K/2K/4K）。
+// geminiImagesImageConfig 把请求里的尺寸换成 Gemini imageConfig，并返回计费档位（1K/2K/4K/8K）。
 //
 //   - 扩展字段 aspect_ratio / image_size（JSON 请求体）优先，按原样交给 Gemini；
 //   - size=WxH：比例取最接近的 Gemini 支持比例，档位按最长边（≤1024 → 1K，≤2048 → 2K，其余 4K），
 //     和 Sub2API / TeamoRouter 的按张计费分档一致；
-//   - size=1K/2K/4K：只定档位；不给或 auto：都不设，Gemini 默认 1K。
+//   - size=1K/2K/4K/8K：只定档位；不给或 auto：都不设，Gemini 默认 1K。
 func geminiImagesImageConfig(req *OpenAIImagesRequest) (map[string]any, string, error) {
 	cfg := map[string]any{}
 	if !req.Multipart && len(req.Body) > 0 {
@@ -175,8 +175,8 @@ func geminiImagesImageConfig(req *OpenAIImagesRequest) (map[string]any, string, 
 			cfg["aspectRatio"] = v
 		}
 		if v := strings.ToUpper(strings.TrimSpace(gjson.GetBytes(req.Body, "image_size").String())); v != "" {
-			if v != "1K" && v != "2K" && v != "4K" {
-				return nil, "", fmt.Errorf("image_size must be one of 1K, 2K, 4K")
+			if v != "1K" && v != "2K" && v != "4K" && v != ImageBillingSize8K {
+				return nil, "", fmt.Errorf("image_size must be one of 1K, 2K, 4K, 8K")
 			}
 			cfg["imageSize"] = v
 		}
@@ -185,7 +185,7 @@ func geminiImagesImageConfig(req *OpenAIImagesRequest) (map[string]any, string, 
 	if size != "" && !strings.EqualFold(size, "auto") {
 		tier, ok := ClassifyImageBillingTier(size)
 		if !ok {
-			return nil, "", fmt.Errorf("invalid size %q: use WIDTHxHEIGHT, 1K, 2K, 4K or auto", size)
+			return nil, "", fmt.Errorf("invalid size %q: use WIDTHxHEIGHT, 1K, 2K, 4K, 8K or auto", size)
 		}
 		if _, set := cfg["imageSize"]; !set {
 			cfg["imageSize"] = tier

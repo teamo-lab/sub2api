@@ -66,7 +66,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 
 	// 解析请求以获取 image_size（用于图片计费）
 	imageInputSize := s.extractImageInputSize(body)
-	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
+	imageSize := geminiImageBillingTier(imageInputSize)
 
 	switch action {
 	case "generateContent", "streamGenerateContent":

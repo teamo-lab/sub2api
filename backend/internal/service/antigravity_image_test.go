@@ -115,8 +115,12 @@ func TestExtractImageSize_InvalidSize(t *testing.T) {
 	body := []byte(`{"generationConfig":{"imageConfig":{"imageSize":"3K"}}}`)
 	require.Equal(t, "2K", NormalizeImageBillingTierOrDefault(svc.extractImageInputSize(body)))
 
-	body = []byte(`{"generationConfig":{"imageConfig":{"imageSize":"8K"}}}`)
+	body = []byte(`{"generationConfig":{"imageConfig":{"imageSize":"16K"}}}`)
 	require.Equal(t, "2K", NormalizeImageBillingTierOrDefault(svc.extractImageInputSize(body)))
+
+	// 8K 是 gemini-nano-banana-3 起的正式档位，不再当无效尺寸。
+	body = []byte(`{"generationConfig":{"imageConfig":{"imageSize":"8K"}}}`)
+	require.Equal(t, "8K", NormalizeImageBillingTierOrDefault(svc.extractImageInputSize(body)))
 
 	body = []byte(`{"generationConfig":{"imageConfig":{"imageSize":"invalid"}}}`)
 	require.Equal(t, "2K", NormalizeImageBillingTierOrDefault(svc.extractImageInputSize(body)))

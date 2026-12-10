@@ -92,7 +92,7 @@ func TestParseGeminiImagesRequest_Validation(t *testing.T) {
 		{"stream", `{"model":"gemini-3-pro-image","prompt":"a cat","stream":true}`, "streaming is not supported"},
 		{"n too big", `{"model":"gemini-3-pro-image","prompt":"a cat","n":5}`, "n must be at most 4"},
 		{"bad size", `{"model":"gemini-3-pro-image","prompt":"a cat","size":"big"}`, "invalid size"},
-		{"bad image_size", `{"model":"gemini-3-pro-image","prompt":"a cat","image_size":"8K"}`, "image_size must be one of"},
+		{"bad image_size", `{"model":"gemini-3-pro-image","prompt":"a cat","image_size":"16K"}`, "image_size must be one of"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

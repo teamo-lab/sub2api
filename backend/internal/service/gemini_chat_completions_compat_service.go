@@ -170,6 +170,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 	}
 	geminiReq = applyGeminiThinkingConfig(ensureGeminiFunctionCallThoughtSignatures(dropGeminiForcedToolChoiceFor(account, originalModel, geminiReq)), thinkingConfig)
 	geminiReq = applyGeminiCompatResponseFormat(geminiReq, originalChatBody, client.responses, mappedModel)
+	// chat 客户端的出图尺寸 / 比例（extra_body.google.image_config 等）两条转换链路都带不过去，这里补上。
+	geminiReq, chatImageSize := applyGeminiChatImageConfig(geminiReq, originalChatBody, client)
 	// 已知要求显式开启「内置工具 + 函数调用」的号，搜索和函数同时出现时直接带上开关，省一次 400 重试。
 	mixedToolsMode := geminiMixedToolsModeFor(account)
 	if adjusted, changed := applyGeminiMixedToolsMode(geminiReq, mixedToolsMode); changed {
@@ -199,6 +201,11 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 	// 流式响应期间不再引用请求来源 / geminiReq（见 ForwardNative 的说明）：图片尺寸先读好，
 	// 缺用量时的估算从 handler 持有的原始 Chat Completions 请求体重新转换。
 	imageInputSize := src.imageInputSize(s)
+	if imageInputSize == "" {
+		imageInputSize = chatImageSize
+	}
+	// 按上游真正回了几张图计费（和原生 ForwardNative 一致）；failover 换号重跑时先清零。
+	beginGeminiImageOutputObservation(c)
 
 	var resp *http.Response
 	var watchdog *geminiUpstreamWatchdog
@@ -280,6 +287,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 					logger.LegacyPrintf("service.gemini_chat_completions", "Gemini account %d: upstream could not fetch image url, retrying with inlined images", account.ID)
 					geminiReq = applyGeminiThinkingConfig(ensureGeminiFunctionCallThoughtSignatures(dropGeminiForcedToolChoiceFor(account, originalModel, retryGeminiReq)), thinkingConfig)
 					geminiReq = applyGeminiCompatResponseFormat(geminiReq, originalChatBody, client.responses, mappedModel)
+					geminiReq, _ = applyGeminiChatImageConfig(geminiReq, originalChatBody, client)
 					buildReq, requestIDHeader = s.buildGeminiChatCompletionsUpstreamRequestFunc(
 						account,
 						mappedModel,
@@ -532,11 +540,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAICompat(
 		usage = &ClaudeUsage{}
 	}
 
-	imageCount := 0
-	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
-	if isImageGenerationModel(originalModel) {
-		imageCount = 1
-	}
+	imageSize := geminiImageBillingTier(imageInputSize)
+	// 先看上游真回了几张图：白名单（isImageGenerationModel）不认 gemini-nano-banana-* 和站长起的别名，
+	// 只按模型名判会把这些出图请求整条按 token 记账；回的是纯文字时也不该按图计费。
+	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
 
 	return &ForwardResult{
 		RequestID:        requestID,
@@ -723,6 +730,7 @@ func (s *GeminiMessagesCompatService) handleOpenAICompatNonStreamingResponseFrom
 			respBody = unwrappedBody
 		}
 	}
+	observeGeminiImageOutputs(c, respBody)
 
 	var geminiResp map[string]any
 	if err := json.Unmarshal(respBody, &geminiResp); err != nil {
@@ -1085,6 +1093,7 @@ func (s *GeminiMessagesCompatService) streamGeminiAsAnthropicEvents(
 						}
 					}
 					markGeminiRouteFirstTokenIfAnswer(c, rawBytes)
+					observeGeminiImageOutputs(c, rawBytes)
 
 					var geminiResp map[string]any
 					if err := json.Unmarshal(rawBytes, &geminiResp); err == nil {

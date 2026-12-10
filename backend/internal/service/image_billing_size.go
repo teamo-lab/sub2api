@@ -10,6 +10,8 @@ const (
 	ImageBillingSize1K = "1K"
 	ImageBillingSize2K = "2K"
 	ImageBillingSize4K = "4K"
+	// ImageBillingSize8K 是 gemini-nano-banana-3 起的 8K 出图（1:1 8192x8192、16:9 10880x6120）。
+	ImageBillingSize8K = "8K"
 
 	ImageSizeSourceOutput  = "output"
 	ImageSizeSourceInput   = "input"
@@ -31,12 +33,15 @@ func ClassifyImageBillingTier(size string) (string, bool) {
 	switch normalized {
 	case "", "auto":
 		return "", false
-	case "1k":
+	case "1k", "512", "0.5k":
+		// Gemini 的 imageSize 还有 "512"（flash / 2.1 的小图档），按 1K 计。
 		return ImageBillingSize1K, true
 	case "2k":
 		return ImageBillingSize2K, true
 	case "4k":
 		return ImageBillingSize4K, true
+	case "8k":
+		return ImageBillingSize8K, true
 	case "2048x2048", "2048x1152":
 		return ImageBillingSize2K, true
 	case "3840x2160", "2160x3840":
@@ -56,10 +61,27 @@ func ClassifyImageBillingTier(size string) (string, bool) {
 		return ImageBillingSize1K, true
 	case maxEdge <= 2048:
 		return ImageBillingSize2K, true
+	case maxEdge > 4096 && width*height > imageBilling8KMinPixels:
+		// 只看最长边会把 4K 的宽幅图（16:9 5504x3072、1:8 等）误判成 8K，所以 8K 还要求面积
+		// 超过 4K 正方形（4096²）的两倍：4K 各比例约 1,600 万像素，8K 各比例约 6,700 万像素。
+		return ImageBillingSize8K, true
 	default:
 		return ImageBillingSize4K, true
 	}
 }
+
+// geminiImageBillingTier 是 Gemini 请求（generationConfig.imageConfig.imageSize）的计费档位。
+// 没给尺寸时 Gemini 出 1K（官方默认），所以缺省按 1K 计；通用的 NormalizeImageBillingTierOrDefault
+// 缺省按 2K，用在 Gemini 上会把不带尺寸的出图多记一档（上游 Wei-Shaw/sub2api#1568 同一问题）。
+func geminiImageBillingTier(size string) string {
+	if tier, ok := ClassifyImageBillingTier(size); ok {
+		return tier
+	}
+	return ImageBillingSize1K
+}
+
+// imageBilling8KMinPixels 是按像素判 8K 的面积下限（4096² 的两倍）。
+const imageBilling8KMinPixels = 2 * 4096 * 4096
 
 func NormalizeImageBillingTierOrDefault(size string) string {
 	if tier, ok := ClassifyImageBillingTier(size); ok {
@@ -223,6 +245,8 @@ func imageTierRank(tier string) int {
 		return 2
 	case ImageBillingSize4K:
 		return 3
+	case ImageBillingSize8K:
+		return 4
 	default:
 		return 0
 	}
@@ -233,7 +257,7 @@ func normalizeImageSizeBreakdown(in map[string]int) map[string]int {
 		return nil
 	}
 	out := make(map[string]int, len(in))
-	for _, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K} {
+	for _, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K, ImageBillingSize8K} {
 		if count := in[tier]; count > 0 {
 			out[tier] = count
 		}
