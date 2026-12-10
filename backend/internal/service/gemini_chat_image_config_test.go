@@ -38,6 +38,26 @@ func TestGeminiChatImageConfigFromBody(t *testing.T) {
 			want: map[string]any{"imageSize": "4K", "aspectRatio": "9:16"},
 		},
 		{
+			name: "SDK-merged google generation_config image_config",
+			body: `{"google":{"generation_config":{"image_config":{"image_size":"8K"}}}}`,
+			want: map[string]any{"imageSize": "8K"},
+		},
+		{
+			name: "OpenAI-style image_size values are dropped, other fields kept",
+			body: `{"extra_body":{"google":{"image_config":{"image_size":"auto","aspect_ratio":"1:1"}}}}`,
+			want: map[string]any{"aspectRatio": "1:1"},
+		},
+		{
+			name: "WxH image_size alone is dropped",
+			body: `{"extra_body":{"google":{"image_config":{"image_size":"1024x1024"}}}}`,
+			want: nil,
+		},
+		{
+			name: "512 is a Gemini size",
+			body: `{"image_config":{"image_size":"512"}}`,
+			want: map[string]any{"imageSize": "512"},
+		},
+		{
 			name: "top-level image_config",
 			body: `{"image_config":{"aspect_ratio":"21:9"}}`,
 			want: map[string]any{"aspectRatio": "21:9"},

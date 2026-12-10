@@ -17,16 +17,23 @@ import (
 //
 // 认这几种写法（先出现的优先）：
 //   - extra_body.google.image_config：Gemini 官方 OpenAI 兼容接口、new-api 的写法；
-//   - extra_body.google.generation_config.image_config：TeamoRouter 文档和测试里的写法；
-//   - google.image_config：OpenAI SDK 把 extra_body 合并到顶层后的样子；
+//   - extra_body.google.generation_config.image_config：TeamoRouter router 单测里用的写法；
+//   - google.image_config / google.generation_config.image_config：OpenAI SDK 把 extra_body 合并到顶层后的样子；
 //   - image_config：直接写在顶层。
+//
+// image_size 只收 Gemini 认的档位（512 / 1K / 2K / 4K / 8K）：有的客户端把 OpenAI 的 size（auto、1024x1024）
+// 照搬过来，原样转给上游会被 400（以前这个字段被忽略、请求照常出 1K），所以别的值丢掉。
 
 var geminiChatImageConfigPaths = []string{
 	"extra_body.google.image_config",
 	"extra_body.google.generation_config.image_config",
 	"google.image_config",
+	"google.generation_config.image_config",
 	"image_config",
 }
+
+// geminiChatImageSizes 是 Gemini imageConfig.imageSize 接受的值。
+var geminiChatImageSizes = map[string]bool{"512": true, "1K": true, "2K": true, "4K": true, ImageBillingSize8K: true}
 
 // geminiChatImageConfigFields 是 Gemini imageConfig 里能从 chat 请求透传的字段：客户端字段名（snake / camel）→ Gemini 字段名。
 var geminiChatImageConfigFields = []struct{ snake, camel string }{
@@ -61,6 +68,9 @@ func geminiChatImageConfigFromBody(body []byte) map[string]any {
 			}
 			if f.camel == "imageSize" {
 				s = strings.ToUpper(s)
+				if !geminiChatImageSizes[s] {
+					continue
+				}
 			}
 			cfg[f.camel] = s
 		}
