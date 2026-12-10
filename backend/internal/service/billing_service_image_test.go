@@ -163,3 +163,21 @@ func TestGetDefaultImagePrice_FallbackHardcoded(t *testing.T) {
 	cost = svc.CalculateImageCost("gemini-3-pro-image", "2K", 1, nil, 1.0)
 	require.InDelta(t, 0.201, cost.TotalCost, 0.0001)
 }
+
+// 8K：默认按 4K 价的 3 倍（官方 token 11340/3780），分组配了 4K 价就按分组 4K 价的 3 倍。
+func TestCalculateImageCost_8K(t *testing.T) {
+	svc := &BillingService{}
+
+	cost := svc.CalculateImageCost("gemini-nano-banana-3", "8K", 1, nil, 1.0)
+	require.InDelta(t, 0.268*3, cost.TotalCost, 0.0001)
+
+	price4K := 0.30
+	cost = svc.CalculateImageCost("gemini-nano-banana-3", "8K", 2, &ImagePriceConfig{Price4K: &price4K}, 1.0)
+	require.InDelta(t, 1.80, cost.TotalCost, 0.0001)
+
+	group := &Group{ImagePrice4K: &price4K}
+	got := group.GetImagePrice("8K")
+	require.NotNil(t, got)
+	require.InDelta(t, 0.90, *got, 0.0001)
+	require.Nil(t, (&Group{}).GetImagePrice("8K"))
+}

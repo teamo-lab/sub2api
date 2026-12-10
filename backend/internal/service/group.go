@@ -172,6 +172,13 @@ func (g *Group) GetImagePrice(imageSize string) *float64 {
 		return g.ImagePrice2K
 	case "4K":
 		return g.ImagePrice4K
+	case ImageBillingSize8K:
+		// 分组没有单独的 8K 价：按 4K 价的倍数（见 imageBilling8KPerFourK），没配 4K 价就用默认值。
+		if g.ImagePrice4K == nil {
+			return nil
+		}
+		price := *g.ImagePrice4K * imageBilling8KPerFourK
+		return &price
 	default:
 		// 未知尺寸默认按 2K 计费
 		return g.ImagePrice2K

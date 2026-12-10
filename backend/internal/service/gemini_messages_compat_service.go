@@ -1230,7 +1230,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	}
 
 	// 图片生成计费（imageInputSize 在发请求前已读好）
-	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
+	imageSize := geminiImageBillingTier(imageInputSize)
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
 
 	return &ForwardResult{
@@ -1797,7 +1797,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 
 	// 图片生成计费
 	imageInputSize := s.extractImageInputSize(clientBody)
-	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
+	imageSize := geminiImageBillingTier(imageInputSize)
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
 
 	return &ForwardResult{

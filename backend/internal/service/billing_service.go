@@ -1854,6 +1854,9 @@ type VideoPriceConfig struct {
 
 const (
 	defaultImageGenerationPrice = 0.134
+	// imageBilling8KPerFourK 是 8K 单价相对 4K 单价的倍数：Gemini 官方按输出 token 计价，
+	// gemini-nano-banana-3 的 4K 一张 3,780 token、8K 一张 11,340 token，正好 3 倍。
+	imageBilling8KPerFourK = 3.0
 
 	defaultGrokImagineImagePrice1K        = 0.02
 	defaultGrokImagineImagePrice2K        = 0.02
@@ -1983,7 +1986,7 @@ func (s *BillingService) CalculateAudioCost(mode string, durationOrUnits float64
 
 // CalculateImageCost 计算图片生成费用
 // model: 请求的模型名称（用于获取 LiteLLM 默认价格）
-// imageSize: 图片尺寸 "1K", "2K", "4K"
+// imageSize: 图片尺寸 "1K", "2K", "4K", "8K"
 // imageCount: 生成的图片数量
 // groupConfig: 分组配置的价格（可能为 nil，表示使用默认值）
 // rateMultiplier: 费率倍数
@@ -2058,6 +2061,11 @@ func (s *BillingService) getImageUnitPrice(model string, imageSize string, group
 			if groupConfig.Price4K != nil {
 				return *groupConfig.Price4K
 			}
+		case ImageBillingSize8K:
+			// 分组没有单独的 8K 价，按分组 4K 价的倍数算（见 imageBilling8KPerFourK）。
+			if groupConfig.Price4K != nil {
+				return *groupConfig.Price4K * imageBilling8KPerFourK
+			}
 		}
 	}
 
@@ -2111,12 +2119,15 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 		basePrice = defaultImageGenerationPrice
 	}
 
-	// 2K 尺寸 1.5 倍，4K 尺寸翻倍
+	// 2K 尺寸 1.5 倍，4K 尺寸翻倍，8K 再按 4K 的倍数算
 	if imageSize == "2K" {
 		return basePrice * 1.5
 	}
 	if imageSize == "4K" {
 		return basePrice * 2
+	}
+	if imageSize == ImageBillingSize8K {
+		return basePrice * 2 * imageBilling8KPerFourK
 	}
 
 	return basePrice
